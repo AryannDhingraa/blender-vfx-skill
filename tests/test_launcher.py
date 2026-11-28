@@ -33,15 +33,28 @@ def home(tmp_path):
 
 
 def _procs(home):
-    out = subprocess.run(["ps", "-eo", "pid,command"], capture_output=True, text=True).stdout
+    out = subprocess.run(["ps", "-ww", "-eo", "pid,command"], capture_output=True, text=True).stdout
     return [l for l in out.splitlines() if "vfx.py" in l and ("studio --root" in l or "runner --root" in l) and home in open(f"/proc/{l.split()[0]}/environ", "rb").read().decode(errors="ignore")] \
         if sys.platform.startswith("linux") else []
+
+
+def logs(h):
+    out = []
+    for d in (h["cfg"] / "logs", h["cfg"].parent.parent / "Library" / "Logs" / "VFX Studio"):
+        for n in ("studio.log", "runner.log"):
+            p = d / n
+            if p.exists():
+                out.append(f"--- {n}\n" + p.read_text()[-3000:])
+    return "\n".join(out)
 
 
 def launch(h, *extra):
     env = dict(h["env"], VFX_LAUNCH_T0=str(time.time()))
     r = subprocess.run([sys.executable, VFX, "app", "--root", h["root"], "--background", *extra], env=env, capture_output=True, text=True, timeout=60)
-    return r.returncode, json.loads((h["cfg"] / "launch.json").read_text())
+    rec = json.loads((h["cfg"] / "launch.json").read_text())
+    if r.returncode != 0:
+        print("LAUNCH FAILED", rec.get("error"), r.stdout[-2000:], r.stderr[-2000:], logs(h), sep="\n")
+    return r.returncode, rec
 
 
 def get(port, path, cookie=None):
