@@ -802,7 +802,9 @@ class Run:
     def ready(self, j, u):
         if self.spec.get("overlap", True):
             return all(self.status.get(f"{dj}:{du}") in ("done", "cached") for dj, du in dep_units(j, u, self.by))
-        return all(self.jobs[d["job"]]["state"] in ("done",) for d in j.get("deps") or [])
+        # one step at a time, in the order listed: every earlier step must be finished
+        earlier = self.spec["jobs"][:[x["id"] for x in self.spec["jobs"]].index(j["id"])]
+        return all(self.jobs[x["id"]]["state"] == "done" for x in earlier)
 
     def mark(self, j, u, ok, err=None):
         k = f"{j['id']}:{u}"

@@ -258,6 +258,9 @@ def test_sequential_mode(env):
     open(os.path.join(env["shot"], "pipe.json"), "w").write(json.dumps(spec))
     req, pr = run_once(env)
     assert pr["state"] == "done" and not pr["overlap"]
+    events = [e for e in ev.read(env["shot"])[0] if e["kind"] in ("op.start", "op.end") and e["op"].startswith("pipeline")]
+    order = [(e["kind"], e["args"][1]) for e in events]
+    assert order == [(k, j) for j in ("extract", "render", "comp", "encode") for k in ("op.start", "op.end")], order
 
 
 @pytest.mark.parametrize("bad, why", [
