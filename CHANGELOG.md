@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.0 (2026-11-29)
+- Native runner (`vfx.py runner`, `vfxlib/runner.py`): executes approved pipelines of declared job types only (ffmpeg extract and encode presets, Blender render with the engine's `render_setup.py`, Blender scripts, stdin frame workers, compare). Trusted executables from `~/.config/blender-vfx/runner.json`; shot-relative paths without `..`, hidden parts or symlinks; outputs confined to the work dir; minimal environment, offline Python.
+- Approvals: HMAC-signed with a key that never leaves the Mac, bound to the spec, every input and script hash, the tools and the engine version; single use; void if anything changes. Requests from the Cowork VM hash the Mac's published tools.
+- Per-frame dependency scheduling with optional overlap, verified outputs only, frame cache keyed on inputs and upstream frames, bounded restarts of crashed workers and Blender, deadlines, stall limits, signed cancel, orphaned runs marked interrupted.
+- Studio: production card with live progress (verified, reused, recent seconds per frame, time left only when measured), plain-language approval review, Approve, Decline and Cancel (session cookie, same Origin, CSRF token, JSON only).
+- `scene_fingerprint.py` and `vfx.py compare video|frames|scene` for reproducibility (PSNR, SSIM, colour tags, temporal steps, scene differences).
+
 ## 2.2.0 (2026-11-28)
 - Studio viewer redesigned for filmmakers: Overview, Activity with Explain this change, Images, Machine, Outside changes and Alerts; Filmmaker and VFX Artist display modes over the same records; plain-language titles from a fixed local table (`vfxlib/plain.py`); agents can add `--title`, `--purpose` and `--component` to any command or note.
 - Machine readings (`vfxlib/telemetry.py`): CPU, GPU busy, unified memory, memory pressure, swap, free storage, thermal state, Blender and ffmpeg processes, the viewer's own cost. Unprivileged methods only; anything unreadable is shown as unavailable with the reason.

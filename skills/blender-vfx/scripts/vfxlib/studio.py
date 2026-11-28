@@ -92,8 +92,7 @@ class Alerts:
     """Deduplicated alerts from deterministic rules. An alert is raised once per condition,
     keeps a count and last-seen time, and resolves when the condition ends."""
     SEV = {"critical": 0, "warning": 1, "info": 2}
-    NOT_MONITORED = ["Approval requests: arrive with the production runner (M2)",
-                     "Worker disconnection: no remote workers yet",
+    NOT_MONITORED = ["Remote workers (the Omen): not connected yet",
                      "Correction budgets: arrive with the quality inspector"]
 
     def __init__(self, started):
@@ -112,7 +111,7 @@ class Alerts:
                                "first": now, "last": now, "count": 1, "active": True}
         self.version += 1
 
-    def update(self, shots, tel, now, root):
+    def update(self, shots, tel, now, root, production=None, runner=None):
         live = set()
 
         def hit(key, *a, **k):
@@ -135,6 +134,23 @@ class Alerts:
                 elif o["state"] == "PASS" and o["op"] in ("run", "resume") and (o.get("end") or 0) >= self.started \
                         and now - (o.get("end") or 0) < 600:
                     hit(key, "info", f"{title} finished", f"took {o.get('dur')} s", now, sid)
+        for sid, prod in (production or {}).items():
+            for r in prod.get("requests", []):
+                name = r.get("title") or r.get("pipeline")
+                if r["status"] == "pending":
+                    hit(f"req:{sid}:{r['rid']}", "info", f"Approval needed: {name}", "open Overview to review it", now, sid)
+                elif r["status"] == "approved" and not (runner or {}).get("online"):
+                    hit(f"runner-off:{r['rid']}", "warning", "Approved work is waiting: the runner is not running",
+                        "start the Studio with start_studio.sh so the runner can pick it up", now, sid)
+            for run in prod.get("runs", []):
+                k = f"run:{sid}:{run['rid']}"
+                if run["state"] in ("failed", "cancelled", "interrupted"):
+                    hit(k, "warning" if run["state"] != "cancelled" else "info", f"{run.get('title') or run['pipeline']}: {run['state']}",
+                        run.get("error") or "", now, sid)
+                elif run["state"] == "done" and (run.get("t") or 0) >= self.started and now - (run.get("t") or 0) < 600:
+                    hit(k, "info", f"{run.get('title') or run['pipeline']} finished", f"in {round(run.get('elapsed_s') or 0)} s", now, sid)
+                if run["state"] == "running" and not (runner or {}).get("online"):
+                    hit(k + ":lost", "warning", "Runner stopped responding during a run", "the run will show as interrupted when the runner restarts", now, sid)
         if tel:
             pr = tel.get("pressure") or {}
             lvl = pr.get("level") if pr.get("available") else None
@@ -187,6 +203,7 @@ class Hub:
         self.telemetry = None
         self.alerts = Alerts(self.started)
         self.discover_cost = None
+        self.prog_seen = {}
 
     def discover(self):
         t0 = time.time()
@@ -294,11 +311,66 @@ class Hub:
                 changed = True
         return changed
 
+    def runner_status(self):
+        p = os.path.join(self.root, "_studio", "runner.json")
+        try:
+            with open(p) as f:
+                r = json.load(f)
+        except (OSError, ValueError):
+            return {"online": False, "why": "the runner has not been started"}
+        r["online"] = r.get("state") != "stopped" and time.time() - (r.get("t") or 0) < 15
+        r.pop("tools", None) if not r["online"] else None
+        return r
+
+    def production(self, path):
+        from . import runner as rn
+        reqs = rn.list_requests(path)[-12:]
+        runs = []
+        for r in reqs:
+            p = rn.sdir(path, "runs", r["rid"], "progress.json")
+            try:
+                with open(p) as f:
+                    runs.append(json.load(f))
+            except (OSError, ValueError):
+                continue
+        slim = [{k: r.get(k) for k in ("rid", "pipeline", "title", "purpose", "affects", "status", "created", "machine", "estimate", "plan",
+                                       "jobs", "inputs", "code", "tools", "engine", "spec_hash", "spec_file")} for r in reqs]
+        return {"requests": slim, "runs": runs}
+
+    def poll_progress(self):
+        changed = False
+        with self.lock:
+            items = list(self.shots.items())
+        for sid, s in items:
+            d = os.path.join(s["path"], "state", "runs")
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for n in names:
+                p = os.path.join(d, n, "progress.json")
+                try:
+                    m = os.stat(p).st_mtime_ns
+                except OSError:
+                    continue
+                if self.prog_seen.get(p) != m:
+                    self.prog_seen[p] = m
+                    try:
+                        with open(p) as f:
+                            pr = json.load(f)
+                    except (OSError, ValueError):
+                        continue
+                    self.broadcast({"type": "progress", "shot": sid, "progress": pr})
+                    changed = True
+        return changed
+
     def _alerts(self, now):
         with self.lock:
-            items = [(sid, list(s["events"])) for sid, s in self.shots.items()]
+            items = [(sid, list(s["events"]), s["path"]) for sid, s in self.shots.items()]
         v = self.alerts.version
-        self.alerts.update([(sid, ev.derive(evs, now=now, here=self.here)) for sid, evs in items], self.telemetry, now, self.root)
+        prod = {sid: self.production(path) for sid, _, path in items}
+        self.alerts.update([(sid, ev.derive(evs, now=now, here=self.here)) for sid, evs, _ in items], self.telemetry, now, self.root,
+                           prod, self.runner_status())
         if self.alerts.version != v:
             self.broadcast({"type": "alerts", "alerts": self.alerts.list()})
 
@@ -312,6 +384,7 @@ class Hub:
                     self.discover()
                     last_disc = t
                 changed = self.poll_once()
+                changed = self.poll_progress() or changed
                 tel_every = self.telemetry_s if self.clients else max(60.0, self.telemetry_s)
                 if self.telemetry_s > 0 and t - last_tel >= tel_every:
                     self.telemetry = self.sampler.sample()
@@ -398,7 +471,8 @@ class Hub:
             counts = collections.Counter(o["state"] for o in ops)
             out.append({"id": sid, "name": os.path.basename(path) if sid != "." else os.path.basename(self.root),
                         "events": evs[-200:], "ops": ops[-150:], "counts": dict(counts), "bad_lines": bad,
-                        "last": evs[-1]["t"] if evs else None, "overview": self._overview(sid, path, ops)})
+                        "last": evs[-1]["t"] if evs else None, "overview": self._overview(sid, path, ops),
+                        "production": self.production(path)})
         pre = {}
         for n in PREFLIGHT_NAMES:
             p = os.path.join(self.root, "_studio", "preflight", n + ".json")
@@ -411,7 +485,8 @@ class Hub:
         settings, _, err = load_settings(self.root)
         return {"version": __version__, "root": self.root, "here": self.here, "machine": ev.machine_kind(),
                 "shots": out, "preflight": pre, "metrics": self.metrics(), "settings": settings, "settings_error": err,
-                "telemetry": self.telemetry, "alerts": self.alerts.list(), "glossary": glossary(), "seq": self.seq}
+                "telemetry": self.telemetry, "alerts": self.alerts.list(), "glossary": glossary(), "seq": self.seq,
+                "runner": self.runner_status()}
 
     def scan(self, sid):
         path = self.shot_dir(sid)
@@ -459,6 +534,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.hub = hub
         self.token = token or secrets.token_urlsafe(24)
         self.session = secrets.token_urlsafe(24)
+        self.csrf = secrets.token_urlsafe(24)
         self.quiet = quiet
         p = self.server_address[1]
         self.allowed_hosts = {f"127.0.0.1:{p}", f"localhost:{p}"}
@@ -504,7 +580,55 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _refuse(self, *a):
         self._send(405, "read-only viewer", headers={"Allow": "GET"})
 
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _refuse
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _refuse
+
+    def do_POST(self):
+        """The only actions that change anything: approve, decline or cancel one exact request.
+        Needs the session cookie, a same-origin Origin header, the CSRF token from /api/state and a
+        JSON body, so a page on another site cannot trigger them even in a signed-in browser."""
+        host = self.headers.get("Host", "")
+        if host not in self.server.allowed_hosts:
+            return self._send(403, "bad host")
+        if not self._authed():
+            return self._send(401, "not signed in")
+        if self.headers.get("Origin") != f"http://{host}":
+            return self._send(403, "cross-site request refused")
+        if not hmac.compare_digest(self.headers.get("X-VFX-CSRF", ""), self.server.csrf):
+            return self._send(403, "missing or wrong request token")
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self._send(415, "JSON only")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if not 0 < n <= 4096:
+            return self._send(413, "body too large or empty")
+        try:
+            body = json.loads(self.rfile.read(n))
+            assert isinstance(body, dict)
+        except (ValueError, AssertionError):
+            return self._send(400, "bad JSON")
+        path = urllib.parse.urlsplit(self.path).path
+        if path not in ("/api/approve", "/api/decline", "/api/cancel"):
+            return self._send(404, "not found")
+        shot = self.server.hub.shot_dir(str(body.get("shot", "")))
+        if not shot:
+            return self._send(404, "unknown shot")
+        from . import runner as rn
+        rid = str(body.get("rid", ""))
+        try:
+            key = rn.load_key(create=True)
+            if path == "/api/approve":
+                rn.approve(shot, rid, str(body.get("spec_hash", "")), key, rn.load_tools(create=True))
+            elif path == "/api/decline":
+                rn.decline(shot, rid)
+            else:
+                if rn.request_status(shot, rid) not in ("running",):
+                    raise rn.SpecError("only a running job can be cancelled")
+                rn.request_cancel(shot, rid, key)
+        except rn.SpecError as e:
+            return self._json({"ok": False, "error": str(e)}, 409)
+        return self._json({"ok": True})
 
     def do_GET(self):
         if self.headers.get("Host", "") not in self.server.allowed_hosts:
@@ -524,7 +648,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with open(os.path.join(UI, name), "rb") as f:
                 return self._send(200, f.read(), ctype)
         if u.path == "/api/state":
-            return self._json(hub.state())
+            st = hub.state()
+            st["csrf"] = self.server.csrf
+            return self._json(st)
         if u.path == "/api/health":
             return self._json(hub.metrics())
         if u.path == "/api/telemetry":
@@ -631,6 +757,23 @@ def _req(port, path, cookie=None, host=None, method="GET"):
     return r.status, dict(r.getheaders()), body
 
 
+def _post(port, path, body, cookie=None, csrf=None, origin="same", ctype="application/json"):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"Host": f"127.0.0.1:{port}", "Content-Type": ctype}
+    if origin:
+        h["Origin"] = f"http://127.0.0.1:{port}" if origin == "same" else origin
+    if cookie:
+        h["Cookie"] = cookie
+    if csrf:
+        h["X-VFX-CSRF"] = csrf
+    data = body if isinstance(body, bytes) else json.dumps(body).encode()
+    c.request("POST", path, body=data, headers=h)
+    r = c.getresponse()
+    out = r.read()
+    c.close()
+    return r.status, out
+
+
 def _lan_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -696,7 +839,8 @@ def selftest(idle_seconds=60, n_events=20, report=None):
             check("login_sets_httponly_cookie", code == 303 and "HttpOnly" in (hdr.get("Set-Cookie") or "")
                   and srv.token not in (hdr.get("Set-Cookie") or ""))
             check("bad_host_refused", _req(port, "/api/state", cookie, host="evil.example:80")[0] == 403)
-            check("post_refused", _req(port, "/api/state", cookie, method="POST")[0] == 405)
+            check("post_to_read_endpoints_refused", _req(port, "/api/state", cookie, method="POST")[0] in (403, 404, 405)
+                  and _post(port, "/api/state", {}, cookie, json.loads(_req(port, "/api/state", cookie)[2])["csrf"])[0] == 404)
             code, _, body = _req(port, "/api/state", cookie)
             check("state_ok", code == 200 and b"shot010" in body)
             check("token_not_in_state", srv.token.encode() not in body)
@@ -710,6 +854,14 @@ def selftest(idle_seconds=60, n_events=20, report=None):
             for name, p in bad.items():
                 check(f"refuses_{name}", _req(port, f"/api/image?shot={sid}&path={q(p)}", cookie)[0] == 404)
             check("unknown_shot_refused", _req(port, "/api/image?shot=..&path=x.png", cookie)[0] == 404)
+            csrf = json.loads(_req(port, "/api/state", cookie)[2])["csrf"]
+            body = {"shot": sid, "rid": "20990101-000000-abcdef", "spec_hash": "0" * 64}
+            check("approve_needs_signin", _post(port, "/api/approve", body, csrf=csrf)[0] == 401)
+            check("approve_needs_request_token", _post(port, "/api/approve", body, cookie)[0] == 403)
+            check("approve_refuses_other_sites", _post(port, "/api/approve", body, cookie, csrf, origin="https://evil.example")[0] == 403)
+            check("approve_refuses_missing_origin", _post(port, "/api/approve", body, cookie, csrf, origin=None)[0] == 403)
+            check("approve_refuses_form_posts", _post(port, "/api/approve", b"shot=x", cookie, csrf, ctype="text/plain")[0] == 415)
+            check("approve_unknown_request_refused", _post(port, "/api/approve", body, cookie, csrf)[0] == 409)
 
             got, seqs, lock = {}, [], threading.Lock()
 

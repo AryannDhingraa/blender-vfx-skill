@@ -81,6 +81,7 @@ flowchart LR
 | `vfx.py assets` | Searches free CC0 models, textures and HDRIs, ranks them for your machine, makes a thumbnail sheet, downloads only after you approve | Working |
 | `vfx.py preflight` | Startup check per machine: engine version and commit, Blender, packages, settings, PASS/FAIL/UNKNOWN per item, report saved per machine | Experimental |
 | `vfx.py event` / `snapshot` / `studio` | Per-shot event log, script snapshots, and a local read-only viewer (127.0.0.1, token login): plain-language activity with "explain this change", machine dials, alerts, interrupted runs and changes made outside the engine | Experimental |
+| `vfx.py runner` / `pipeline` / `compare` | Native runner for approved pipelines (render, frame workers, encode), per-frame caching and progress, signed single-use approvals, reproducibility checks | Experimental |
 | `vfx.py tidy` / `doctor` / `package` | Clutter and duplicate report, install check, zip for upload | Working |
 | `build_proxy.py` | Fits walls and floors to tracked points and bakes the plate projection onto them | Working |
 | `destruction.py` | Breaks only the area around an impact, with rigid bodies that wake on the hit | Working |

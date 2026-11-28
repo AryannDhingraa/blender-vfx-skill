@@ -5,7 +5,10 @@
   vfx.py preflight [--root PROJECTS] [--shot SHOT_DIR] [--require-native]   PASS/FAIL per item, report per machine
   vfx.py event note|show|reconcile|scan SHOT_DIR ["text"]    the shot's event log
   vfx.py snapshot SHOT_DIR SCRIPT [--label NAME] record a script before running it
-  vfx.py studio --root PROJECTS [--open]         local read-only viewer (127.0.0.1)
+  vfx.py studio --root PROJECTS [--open]         local viewer (127.0.0.1); approve, decline, cancel are its only actions
+  vfx.py runner --root PROJECTS                  native runner: executes approved pipelines only
+  vfx.py pipeline submit|status|cancel SHOT [PIPELINE.json]   request approval for a pipeline, list runs
+  vfx.py compare video|frames|scene A B          reproducibility numbers (PSNR, SSIM, tags, scene diff)
   vfx.py status SHOT_DIR                         state, stale results, jobs (one call)
   vfx.py state init|show|set|done|reopen|record|check|invalidate|recover SHOT_DIR ...
   vfx.py analyse PLATE [--state SHOT_DIR]        camera move, blur, exposure, solve type
@@ -33,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from vfxlib import __version__  # noqa: E402
-from vfxlib.common import out  # noqa: E402
+from vfxlib.common import out, atomic_write  # noqa: E402
 
 
 def _val(v):
@@ -109,6 +112,53 @@ def cmd_snapshot(a):
         ev.append(a.dir, "note", source="snapshot", summary=f"About {e['label']}", title=a.title, purpose=a.purpose,
                   component=a.component, ref=e["id"])
     return out({"ok": True, "sha": e["sha"], "stored": e.get("stored"), "added": e.get("added"), "removed": e.get("removed")})
+
+
+def cmd_runner(a):
+    from vfxlib import runner
+    return runner.serve(a.root, once=a.once)
+
+
+def cmd_pipeline(a):
+    from vfxlib import runner
+    try:
+        if a.op == "submit":
+            rel = os.path.relpath(os.path.abspath(a.file), os.path.abspath(a.dir))
+            r = runner.submit(a.dir, rel)
+            return out({"ok": True, "rid": r["rid"], "plan": r["plan"], "estimate": r["estimate"],
+                        "next": "review and approve it in the Studio"})
+        if a.op == "cancel":
+            key = runner.load_key()
+            if not key:
+                return out({"ok": False, "error": "cancel works only on the machine that runs the runner"}, 2)
+            runner.request_cancel(a.dir, a.rid, key)
+            return out({"ok": True})
+        reqs = runner.list_requests(a.dir)
+        rows = []
+        for r in reqs[-a.last:]:
+            p = os.path.join(a.dir, "state", "runs", r["rid"], "progress.json")
+            pr = json.load(open(p)) if os.path.exists(p) else {}
+            rows.append({"rid": r["rid"], "pipeline": r["pipeline"], "status": r["status"], "elapsed_s": pr.get("elapsed_s"),
+                         "jobs": {j["id"]: f"{j['state']} {j['verified'] + j['cached']}/{j['total']}" for j in pr.get("jobs", [])},
+                         "error": pr.get("error")})
+        return out({"ok": True, "requests": rows})
+    except runner.SpecError as e:
+        return out({"ok": False, "error": str(e)}, 2)
+
+
+def cmd_compare(a):
+    from vfxlib import compare
+    if a.kind == "video":
+        import shutil
+        rep = compare.video(shutil.which("ffmpeg"), shutil.which("ffprobe"), a.a, a.b)
+    elif a.kind == "frames":
+        lo, hi = (int(x) for x in a.frames.split("-"))
+        rep = compare.frames(a.a, a.b, lo, hi)
+    else:
+        rep = compare.scene(a.a, a.b)
+    if a.report:
+        atomic_write(a.report, json.dumps(rep, indent=1))
+    return out(rep)
 
 
 def cmd_studio(a):
@@ -303,6 +353,13 @@ def main(argv=None):
     p.add_argument("--last", type=int, default=15); p.set_defaults(fn=cmd_event)
     p = sub.add_parser("snapshot"); p.add_argument("dir"); p.add_argument("file"); p.add_argument("--label")
     p.set_defaults(fn=cmd_snapshot)
+    p = sub.add_parser("runner"); p.add_argument("--root", required=True); p.add_argument("--once", action="store_true")
+    p.set_defaults(fn=cmd_runner)
+    p = sub.add_parser("pipeline"); p.add_argument("op", choices=["submit", "status", "cancel"]); p.add_argument("dir")
+    p.add_argument("file", nargs="?"); p.add_argument("--rid"); p.add_argument("--last", type=int, default=10)
+    p.set_defaults(fn=cmd_pipeline)
+    p = sub.add_parser("compare"); p.add_argument("kind", choices=["video", "frames", "scene"]); p.add_argument("a"); p.add_argument("b")
+    p.add_argument("--frames", default="1-1"); p.add_argument("--report"); p.set_defaults(fn=cmd_compare)
     p = sub.add_parser("studio"); p.add_argument("--root"); p.add_argument("--port", type=int, default=8765)
     p.add_argument("--open", action="store_true"); p.add_argument("--selftest", action="store_true")
     p.add_argument("--idle-seconds", type=float, default=60); p.add_argument("--report")

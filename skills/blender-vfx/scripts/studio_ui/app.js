@@ -26,7 +26,7 @@ function ago(t) {
   return new Date(t * 1000).toLocaleDateString();
 }
 function where(m) { return m === "mac" ? "Mac" : m === "cowork-vm" ? "Cowork VM" : m === "linux" ? "Linux machine" : m === "windows" ? "Windows PC" : (m || "unknown machine"); }
-const ENGINE_SOURCES = new Set(["preflight", "selftest", "snapshot"]);  // notes the engine itself wrote
+const ENGINE_SOURCES = new Set(["preflight", "selftest", "snapshot", "runner"]);  // notes the engine itself wrote
 const CHECK_WORDS = { PASS: "OK", FAIL: "Problem", UNKNOWN: "Not found", NOT_APPLICABLE: "Not needed here" };
 function opInfo(op) {
   const g = G().ops;
@@ -44,6 +44,130 @@ async function get(path) {
   return r.json();
 }
 const shot = () => (S.data ? S.data.shots.find((s) => s.id === S.shot) : null);
+async function post(path, body) {  // the only writes: approve, decline, cancel. Same-origin, CSRF token, JSON.
+  const r = await fetch(path, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-VFX-CSRF": S.data.csrf },
+    body: JSON.stringify(body) });
+  let j = {}; try { j = await r.json(); } catch (e) { j = { error: await r.text().catch(() => String(r.status)) }; }
+  if (!r.ok || !j.ok) throw new Error(j.error || String(r.status));
+  return j;
+}
+function dur(s) {
+  if (s === null || s === undefined) return null;
+  s = Math.round(s); if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60), r = s % 60; if (m < 60) return `${m} min ${r ? r + " s" : ""}`.trim();
+  return `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+const STEP_WORDS = { waiting: "Waiting", running: "Running", done: "Done", failed: "Failed", cancelled: "Cancelled", interrupted: "Interrupted" };
+const STEP_STATE = { waiting: "NOT_APPLICABLE", running: "running", done: "PASS", failed: "FAIL", cancelled: "UNKNOWN", interrupted: "interrupted" };
+
+// ---------- production: progress and approvals ----------
+function progressCard(s) {
+  const box = el("div"); box.id = "prod-card";
+  const prod = s.production || { requests: [], runs: [] };
+  const runner = S.data.runner || {};
+  const live = prod.runs.filter((r) => r.state === "running");
+  const pending = prod.requests.filter((r) => r.status === "pending");
+  box.append(add(el("p", "small"), status(runner.online ? "PASS" : "UNKNOWN", runner.online ? `Runner online on the ${where(runner.machine)}` : "Runner not running"),
+    runner.online ? null : el("span", "faint small", "  start it with start_studio.sh")));
+  for (const run of live) box.append(runBlock(s, run));
+  if (!live.length) {
+    const last = prod.runs.slice(-1)[0];
+    if (last) box.append(add(el("p", "small"), status(STEP_STATE[last.state] || "UNKNOWN", `${last.title || last.pipeline}: ${STEP_WORDS[last.state] || last.state}`),
+      el("span", "faint small", `  ${dur(last.elapsed_s) || ""} · ${ago(last.t)}`)), lastRunLink(s, last));
+    else box.append(el("p", "muted small", "No production runs yet"));
+  }
+  box.append(el("h2", "", "Approvals"));
+  if (!pending.length) box.append(el("p", "muted small", "Nothing waiting for you"));
+  for (const r of pending) {
+    const b = el("button", "btn approve", `Review: ${r.title || r.pipeline}`);
+    b.onclick = () => reviewRequest(s, r);
+    box.append(b);
+  }
+  return box;
+}
+function lastRunLink(s, run) {
+  const b = el("button", "btn small", "Show steps"); b.onclick = () => { const d = openDrawer(); d.className = ""; d.replaceChildren(runBlock(s, run, true)); };
+  return b;
+}
+function runBlock(s, run, full) {
+  const box = el("div", "run");
+  add(box, el("div", "big", run.title || run.pipeline),
+    el("p", "muted small", `${STEP_WORDS[run.state] || run.state} · ${dur(run.elapsed_s)} so far · ${where(run.machine)} · ${run.overlap ? "steps overlap" : "one step at a time"}`));
+  if (run.error) box.append(el("p", "st-warn small", run.error));
+  for (const j of run.jobs) {
+    const row = el("div", "step");
+    const top = add(el("div", "steptop"), el("span", "", j.title), status(STEP_STATE[j.state] || "UNKNOWN", STEP_WORDS[j.state] || j.state));
+    const bar = el("div", `bar${j.pct === null && j.state === "running" ? " indet" : ""}`);
+    const fill = el("div", "fill"); fill.style.width = `${j.pct === null ? (j.state === "done" ? 100 : 0) : j.pct}%`;
+    const reuse = el("div", "reuse"); reuse.style.width = `${j.total ? (100 * j.cached / j.total) : 0}%`;
+    bar.append(reuse, fill);
+    const bits = [];
+    if (j.total > 1) bits.push(`${j.verified + j.cached} of ${j.total} frames verified`);
+    if (j.cached) bits.push(`${j.cached} reused`);
+    if (j.failed) bits.push(`${j.failed} failed`);
+    if (j.avg_unit_s !== null && j.avg_unit_s !== undefined) bits.push(`${j.avg_unit_s} s per frame (recent)`);
+    if (j.eta_s !== null && j.eta_s !== undefined) bits.push(`about ${dur(j.eta_s)} left`);
+    else if (j.state === "running" && j.total > 1) bits.push("time left: measuring");
+    if (j.elapsed_s !== null && j.elapsed_s !== undefined) bits.push(`${dur(j.elapsed_s)} elapsed`);
+    if (j.state === "running" && j.workers > 1) bits.push(`${j.running} of ${j.workers} workers busy`);
+    if (j.restarts) bits.push(`${j.restarts} restart(s)`);
+    add(row, top, bar, el("div", "faint small", bits.join(" · ")));
+    if (j.error) row.append(el("div", "st-warn small", j.error));
+    box.append(row);
+  }
+  if (run.state === "running") {
+    const c = el("button", "btn danger", "Cancel this run");
+    c.onclick = async () => {
+      if (!confirm("Cancel this run? Frames already verified are kept and reused next time.")) return;
+      try { await post("/api/cancel", { shot: s.id, rid: run.rid }); c.textContent = "Cancelling…"; c.disabled = true; } catch (e) { alert(`Could not cancel: ${e.message}`); }
+    };
+    box.append(c);
+  }
+  return box;
+}
+function reviewRequest(s, r) {
+  const d = openDrawer(); d.className = "ex"; d.replaceChildren();
+  add(d, el("div", "faint small", "Approval needed"), el("h1", "", r.title || r.pipeline));
+  section(d, "Why", r.purpose, "Not given.");
+  if (r.affects) section(d, "What it affects", r.affects, "");
+  add(d, el("h3", "", "What will run"));
+  const ul = el("ul", "plainlist");
+  for (const j of r.jobs) {
+    const p = r.plan[j.id] || {};
+    const fr = j.frames ? `frames ${j.frames[0]}–${j.frames[1]}` : "one step";
+    const reuse = p.units > 1 ? (p.todo === 0 ? "all reused, nothing to redo" : p.cached ? `${p.todo} to do, ${p.cached} reused` : `${p.todo} to do`) : (p.todo === 0 ? "reused" : "to do");
+    ul.append(el("li", "", `${j.title || j.id} (${fr}): ${reuse}`));
+  }
+  d.append(ul);
+  add(d, el("h3", "", "Files it will write"));
+  const outs = [...new Set(r.jobs.flatMap((j) => j.outputs || []))];
+  d.append(el("p", "", outs.map((o) => o.replace(/####/g, "0001…")).join("\n") || "none"));
+  add(d, el("h3", "", "Estimated time"));
+  d.append(el("p", r.estimate && r.estimate.seconds ? "" : "unknown", r.estimate && r.estimate.seconds ? `${dur(r.estimate.seconds)} (${r.estimate.source})` : `Not measured yet: ${(r.estimate && r.estimate.source) || "no previous run"}`));
+  add(d, el("h3", "", "Safety"));
+  d.append(el("p", "small", "Runs only on this Mac with the trusted Blender, Python and ffmpeg. Approval covers exactly this request: if any listed script or input file changes, it stops being valid. It can run once."));
+  const det = add(el("details"), el("summary", "", "Technical details"));
+  if (vfx()) det.open = true;
+  det.append(el("div", "faint small", "Scripts and code it runs (SHA-256)"), el("pre", "", Object.entries(r.code || {}).map(([k, v]) => `${v.slice(0, 16)}  ${k}`).join("\n") || "none"));
+  det.append(el("div", "faint small", "Inputs"), el("pre", "", (r.inputs || []).join("\n")));
+  det.append(el("div", "faint small", "Tools"), el("pre", "", Object.entries(r.tools || {}).map(([k, v]) => `${k}: ${v.path}`).join("\n")));
+  det.append(el("div", "faint small", "Request"), el("pre", "", `id ${r.rid}\nspec ${r.spec_file}\nhash ${r.spec_hash}\nengine ${r.engine && r.engine.version} ${r.engine && r.engine.commit}`));
+  d.append(det);
+  const bar = el("div", "actions");
+  const ok = el("button", "btn primary", "Approve and run"), no = el("button", "btn", "Decline");
+  const msg = el("p", "small");
+  ok.onclick = async () => {
+    ok.disabled = no.disabled = true; msg.textContent = "Checking the request again before approving…";
+    try { await post("/api/approve", { shot: s.id, rid: r.rid, spec_hash: r.spec_hash }); msg.className = "st-ok small"; msg.textContent = "Approved. The runner will start it within a few seconds."; refresh(); }
+    catch (e) { msg.className = "st-warn small"; msg.textContent = `Not approved: ${e.message}`; ok.disabled = no.disabled = false; }
+  };
+  no.onclick = async () => {
+    ok.disabled = no.disabled = true;
+    try { await post("/api/decline", { shot: s.id, rid: r.rid }); msg.textContent = "Declined."; refresh(); }
+    catch (e) { msg.className = "st-warn small"; msg.textContent = e.message; ok.disabled = no.disabled = false; }
+  };
+  add(bar, ok, no); d.append(bar, msg);
+}
 const q = (s) => encodeURIComponent(s);
 
 // ---------- items: ops (engine records) + notes and script versions ----------
@@ -226,11 +350,9 @@ function viewOverview() {
     const img = el("img"); img.alt = ov.latest_image.path; img.src = `/api/image?shot=${q(s.id)}&path=${q(ov.latest_image.path)}&v=${ov.latest_image.mtime}`; pv.append(img);
     pic.append(pv, el("div", "faint small", `${ov.latest_image.path} · ${ago(ov.latest_image.mtime)}`));
   } else { pv.append(el("div", "empty", "No render or review image yet")); pic.append(pv); }
-  const now = add(el("div", "card"), el("h2", "", "Right now"));
-  if (ov.running && ov.running.length) for (const o of ov.running) now.append(el("div", "big", o.title || opInfo(o.op).title), status(o.state));
-  else now.append(el("div", "big", "Nothing running"), el("p", "muted small", `Last activity ${ago(s.last)}`));
+  const now = add(el("div", "card"), el("h2", "", "Production"));
+  now.append(progressCard(s));
   now.append(el("h2", "", "Live Blender view"), add(el("p", "small muted"), el("span", "tag planned", "Planned"), document.createTextNode(" arrives with the Blender add-on")));
-  now.append(el("h2", "", "Approvals"), add(el("p", "small muted"), el("span", "tag planned", "Not available yet"), document.createTextNode(" arrive with the production runner")));
   hero.append(pic, now); v.append(hero);
 
   const row = el("div", "grid g-4"); row.style.marginTop = "14px";
@@ -446,6 +568,14 @@ function connect() {
     const gap = S.lastSeq !== null && m.seq > S.lastSeq + 1;
     if (m.seq > (S.lastSeq || 0)) S.lastSeq = m.seq;
     if (gap || m.type === "event" || m.type === "reload") { soon(); return; }  // missed a message: catch up from /api/state
+    if (m.type === "progress" && S.data) {
+      const sh = S.data.shots.find((x) => x.id === m.shot);
+      if (sh && sh.production) {
+        const i = sh.production.runs.findIndex((r) => r.rid === m.progress.rid);
+        if (i >= 0) sh.production.runs[i] = m.progress; else { sh.production.runs.push(m.progress); soon(); }
+        if (S.view === "overview" && sh.id === S.shot && $("prod-card")) $("prod-card").replaceWith(progressCard(sh));
+      }
+    }
     if (m.type === "telemetry" && S.data) {
       S.data.telemetry = m.telemetry;
       if (S.view === "machine") render();
@@ -453,7 +583,7 @@ function connect() {
     }
     if (m.type === "alerts" && S.data) { notifyNew(m.alerts); S.data.alerts = m.alerts; renderChrome(); if (S.view === "alerts" || S.view === "overview") render(); }
   };
-  for (const t of ["event", "reload", "telemetry", "alerts", "error"]) es.addEventListener(t, handle);
+  for (const t of ["event", "reload", "telemetry", "alerts", "error", "progress"]) es.addEventListener(t, handle);
 }
 
 // Links like #view=activity&mode=vfx-artist&shot=benchmarks/iris&open=snapshot open a screen directly.
