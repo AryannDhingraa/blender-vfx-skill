@@ -6,6 +6,7 @@
 - Per-frame dependency scheduling with optional overlap, verified outputs only, frame cache keyed on inputs and upstream frames, bounded restarts of crashed workers and Blender, deadlines, stall limits, signed cancel, orphaned runs marked interrupted.
 - Studio: production card with live progress (verified, reused, recent seconds per frame, time left only when measured), plain-language approval review, Approve, Decline and Cancel (session cookie, same Origin, CSRF token, JSON only).
 - `scene_fingerprint.py` and `vfx.py compare video|frames|scene` for reproducibility (PSNR, SSIM, colour tags, temporal steps, scene differences).
+- Steps can read files that earlier steps write (a rebuilt .blend, fingerprints); frame steps wait for single steps they depend on. Each run records CPU, GPU, memory, pressure and swap readings (`hardware.jsonl`) and per-step start and end times; the Studio shows the summary. Compare reports bit-identical frames and reads depth maps (.npy).
 
 ## 2.2.0 (2026-11-28)
 - Studio viewer redesigned for filmmakers: Overview, Activity with Explain this change, Images, Machine, Outside changes and Alerts; Filmmaker and VFX Artist display modes over the same records; plain-language titles from a fixed local table (`vfxlib/plain.py`); agents can add `--title`, `--purpose` and `--component` to any command or note.
