@@ -249,6 +249,7 @@ def launch(root, background=False, t0=None, open_ui=True):
             rec["studio"] = "already running"
         else:
             old = (info or {}).get("pid")
+            spawned = time.time()
             proc = _spawn(["studio", "--root", root, "--service"], "studio.log")
             rec["studio"] = "started"
             deadline = time.time() + 20
@@ -257,7 +258,8 @@ def launch(root, background=False, t0=None, open_ui=True):
                     rec["error"] = f"the Studio stopped while starting (exit {proc.returncode}); see {os.path.join(log_dir(), 'studio.log')}"
                     break
                 info = read_json(cpath("studio.json"))
-                if info and info.get("pid") == proc.pid and info.get("pid") != old and health(info.get("port"), secret, timeout=0.3):
+                # not matched on the PID: a macOS framework Python may start the interpreter as a child process
+                if info and info.get("t", 0) >= spawned - 1 and info.get("pid") != old and health(info.get("port"), secret, timeout=0.3):
                     break
                 if time.time() > deadline:
                     rec["error"] = "the Studio did not answer within 20 s"

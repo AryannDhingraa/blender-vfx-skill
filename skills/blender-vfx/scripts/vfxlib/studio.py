@@ -776,10 +776,12 @@ def serve_service(root, telemetry_s=10.0, ports=None):
     """App mode, started by VFX Studio.app: one instance per user (lock), first free port from 8765,
     writes ~/.config/blender-vfx/studio.json, logs only to the app's log file, runs until the
     Studio's Quit action or SIGTERM."""
+    import faulthandler
     import signal
     from .common import FileLock, LockTimeout
     from .launcher import PORTS, cpath, load_secret
     from .events import pid_start
+    faulthandler.dump_traceback_later(12, exit=False)  # a slow start leaves a stack trace in the app's log
     if not os.path.isdir(root):
         print(json.dumps({"ok": False, "error": f"root not found: {root}"}), flush=True)
         return 2
@@ -811,6 +813,7 @@ def serve_service(root, telemetry_s=10.0, ports=None):
                 "engine": __version__, "root": srv.hub.root}
         from .common import atomic_write
         atomic_write(cpath("studio.json"), json.dumps(info))
+        faulthandler.cancel_dump_traceback_later()
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} VFX Studio {__version__} on 127.0.0.1:{info['port']} (app mode)", flush=True)
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, lambda *_: srv.quit.set())
