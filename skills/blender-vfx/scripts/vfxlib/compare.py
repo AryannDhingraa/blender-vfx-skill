@@ -155,7 +155,10 @@ def scene(path_a, path_b, tol=1e-3):
             continue
         diffs.append({"key": k, "a": va, "b": vb})
     sections = sorted({d["key"].split("/")[0] for d in diffs})
-    return {"kind": "scene", "identical_hash": a.get("hash") == b.get("hash"), "differences": len(diffs), "sections_differing": sections,
+    import hashlib
+    same_bytes = hashlib.sha256(open(path_a, "rb").read()).digest() == hashlib.sha256(open(path_b, "rb").read()).digest()
+    return {"kind": "scene", "identical_hash": a.get("hash") is not None and a.get("hash") == b.get("hash"),
+            "byte_identical": same_bytes, "tolerance": tol, "differences": len(diffs), "sections_differing": sections,
             "first_differences": diffs[:25], "objects": [len(a.get("objects", {})), len(b.get("objects", {}))],
             "materials": [len(a.get("materials", {})), len(b.get("materials", {}))]}
 
