@@ -22,7 +22,19 @@ import json, os, sys, time
 sys.path.insert(0, %(tests)r)
 from test_frames import _exr
 a = sys.argv[1:]
+rest = a[a.index("--") + 1:] if "--" in a else []
 a = a[:a.index("--")] if "--" in a else a
+if "-o" not in a:  # script mode: the fingerprint script is imitated, other scripts run as plain Python
+    script = a[a.index("-P") + 1]
+    blend = a[1] if len(a) > 1 and a[1].endswith(".blend") else None
+    if script.endswith("scene_fingerprint.py"):
+        import hashlib
+        data = open(blend, "rb").read()
+        json.dump({"hash": hashlib.sha256(data).hexdigest(), "render": {"bytes": len(data)}}, open(rest[0], "w"))
+    else:
+        sys.argv = [script] + rest
+        exec(open(script).read())
+    sys.exit(0)
 out = a[a.index("-o") + 1]
 if "-a" in a:
     frames = list(range(int(a[a.index("-s") + 1]), int(a[a.index("-e") + 1]) + 1))
@@ -377,3 +389,33 @@ def test_tool_patterns_only_replace_the_frame_token(tmp_path):
     assert bl.endswith("T0000gn/50% shot/render/####.exr"), bl
     with pytest.raises(R.SpecError):
         R.tool_pattern(str(tmp_path), "a#b/####.exr", "blender")
+
+
+def test_rebuild_pipeline_reads_outputs_of_earlier_steps(env):
+    shot = env["shot"]
+    os.makedirs(os.path.join(shot, "src", "build"), exist_ok=True)
+    build = os.path.join(shot, "src", "build", "build.py")
+    open(build, "w").write("import sys\nopen(sys.argv[1], 'wb').write(open('src/scene.blend', 'rb').read())\n")
+    spec = {"pipeline": "rebuild", "title": "Rebuild", "purpose": "test", "workdir": "work", "jobs": [
+        {"id": "build", "type": "blender_script", "script": "src/build/build.py", "args": ["work/rb/x.blend"], "outputs": ["work/rb/x.blend"]},
+        {"id": "fp_orig", "type": "blender_script", "script": "engine:scene_fingerprint", "blend": "src/scene.blend",
+         "args": ["work/rb/orig.json"], "outputs": ["work/rb/orig.json"]},
+        {"id": "fp_new", "type": "blender_script", "script": "engine:scene_fingerprint", "blend": "work/rb/x.blend",
+         "args": ["work/rb/new.json"], "outputs": ["work/rb/new.json"], "deps": [{"job": "build"}]},
+        {"id": "cmp", "type": "compare", "kind": "scene", "a": "work/rb/orig.json", "b": "work/rb/new.json",
+         "output": "work/rb/cmp.json", "deps": [{"job": "fp_orig"}, {"job": "fp_new"}]}]}
+    open(os.path.join(shot, "pipe.json"), "w").write(json.dumps(spec))
+    req, pr = run_once(env)  # x.blend does not exist when the request is made
+    assert pr["state"] == "done", pr
+    rep = json.load(open(os.path.join(shot, "work/rb/cmp.json")))
+    assert rep["identical_hash"] and rep["differences"] == 0
+    req, pr = run_once(env)
+    assert all(j["cached"] == 1 for j in pr["jobs"]), pr["jobs"]
+    open(build, "a").write("# changed\n")
+    req, pr = run_once(env)
+    j = jobs(pr)
+    assert (j["build"]["verified"], j["fp_orig"]["cached"], j["fp_new"]["verified"], j["cmp"]["verified"]) == (1, 1, 1, 1)
+    open(os.path.join(shot, "work/rb/x.blend"), "w").close()  # a blend that is not produced by a dependency must exist
+    spec["jobs"][2]["deps"] = []
+    with pytest.raises(R.SpecError):
+        R.validate(shot, dict(spec, jobs=[spec["jobs"][0], dict(spec["jobs"][2], blend="work/rb/missing.blend")]))

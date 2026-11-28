@@ -146,7 +146,8 @@ def detect_tools():
     t = {"blender": find_blender(None), "python": venv if os.path.exists(venv) else sys.executable,
          "ffmpeg": shutil.which("ffmpeg") or ("/opt/homebrew/bin/ffmpeg" if os.path.exists("/opt/homebrew/bin/ffmpeg") else None),
          "ffprobe": shutil.which("ffprobe") or ("/opt/homebrew/bin/ffprobe" if os.path.exists("/opt/homebrew/bin/ffprobe") else None)}
-    return {k: os.path.realpath(v) if v else None for k, v in t.items()}
+    # a venv interpreter must keep its own path: resolving the symlink would lose the venv's packages
+    return {k: (os.path.abspath(v) if k == "python" else os.path.realpath(v)) if v else None for k, v in t.items()}
 
 
 def load_tools(create=False):
@@ -227,7 +228,7 @@ def validate(shot, spec):
         for k in ("deadline_s", "stall_s"):
             if k in j and not (isinstance(j[k], (int, float)) and 10 <= j[k] <= 48 * 3600):
                 raise SpecError(f"job {j['id']}: {k} must be between 10 s and 48 h")
-        _validate_job(shot, wd, j)
+        _validate_job(shot, wd, j, produced_by_deps(spec, j))
         ids.add(j["id"])
         jobs.append(j)
     if not jobs:
@@ -258,7 +259,26 @@ def _script(shot, rel):
     return p
 
 
-def _validate_job(shot, wd, j):
+def job_output_rels(j):
+    """Shot-relative files or frame patterns a job writes."""
+    t = j["type"]
+    if t in ("ffmpeg_extract", "blender_render", "ffmpeg_encode", "compare"):
+        return [j["output"]] if j.get("output") else []
+    return list(j.get("outputs") or [])
+
+
+def produced_by_deps(spec, j):
+    """Paths this job reads that an earlier step it depends on writes. They do not exist yet when the
+    request is made; their identity comes from the dependency's cache keys instead of a file hash."""
+    by = {x["id"]: x for x in spec.get("jobs") or [] if isinstance(x, dict) and "id" in x}
+    out = set()
+    for d in j.get("deps") or []:
+        if isinstance(d, dict) and d.get("job") in by:
+            out |= set(job_output_rels(by[d["job"]]))
+    return out
+
+
+def _validate_job(shot, wd, j, produced=frozenset()):
     t, jid = j["type"], j["id"]
     known = {"id", "type", "title", "purpose", "deps", "deadline_s", "stall_s"}
     fields = {
@@ -306,7 +326,9 @@ def _validate_job(shot, wd, j):
     elif t == "blender_script":
         _script(shot, j["script"])
         if j.get("blend"):
-            safe_rel(shot, j["blend"])
+            safe_rel(shot, j["blend"], must_exist=j["blend"] not in produced)
+            if not j["blend"].endswith(".blend"):
+                raise SpecError(f"job {jid}: blend must be a .blend file")
         _str_list(j.get("args") or [], jid)
         for o in j.get("outputs") or []:
             _out_rel(shot, wd, o)
@@ -333,7 +355,7 @@ def _validate_job(shot, wd, j):
             if j["kind"] == "frames":
                 _pattern_dir(shot, v)
             else:
-                safe_rel(shot, v, must_exist=False)
+                safe_rel(shot, v, must_exist=v not in produced)
         if j["kind"] == "frames":
             _frames(j["frames"], jid)
         _out_rel(shot, wd, j["output"])
@@ -400,15 +422,23 @@ def code_files(shot, job):
     return {f: _sha(f) for f in sorted(files)}
 
 
-def job_inputs(shot, job):
-    """Shot-relative input files of one job (not frame patterns produced by other jobs)."""
+def job_inputs(shot, job, produced=frozenset()):
+    """Shot-relative input files of one job, leaving out what its dependencies produce."""
     keys = {"ffmpeg_extract": ["input"], "ffmpeg_encode": ["audio"], "blender_render": ["blend"],
             "blender_script": ["blend"], "python_frames": [], "compare": []}[job["type"]]
     out = [job[k] for k in keys if job.get(k)]
     out += list(job.get("inputs") or [])
-    if job["type"] == "compare" and job["kind"] == "video":
-        out += [job["b"]]
-    return out
+    if job["type"] == "compare" and job["kind"] in ("video", "scene"):
+        out += [job["a"], job["b"]]
+    return [r for r in out if r not in produced]
+
+
+def job_dirs(job, produced=frozenset()):
+    """Folders whose content a job depends on: remap targets, folder env values, reference frame folders."""
+    dirs = list((job.get("remap") or {}).values()) + [v for v in (job.get("env") or {}).values() if isinstance(v, str)]
+    if job["type"] == "compare" and job["kind"] == "frames":
+        dirs += [os.path.dirname(job[k]) for k in ("a", "b") if job[k] not in produced and os.path.dirname(job[k])]
+    return dirs
 
 
 def tools_needed(spec):
@@ -426,7 +456,8 @@ def manifest(shot, spec, tools):
     root = os.path.realpath(shot)
     for j in spec["jobs"]:
         mine = {"code": {}, "dirs": {}}
-        for rel in job_inputs(shot, j):
+        produced = produced_by_deps(spec, j)
+        for rel in job_inputs(shot, j, produced):
             inputs[rel] = fingerprint(safe_rel(shot, rel))
         for p, h in code_files(shot, j).items():
             k = os.path.relpath(p, root) if p.startswith(root + os.sep) else "engine:" + os.path.relpath(p, SCRIPTS)
@@ -434,8 +465,7 @@ def manifest(shot, spec, tools):
         if j["type"] == "blender_render":
             k = "engine:" + ENGINE_SCRIPTS["render_setup"]
             code[k] = mine["code"][k] = _sha(os.path.join(SCRIPTS, ENGINE_SCRIPTS["render_setup"]))
-        dirs = list((j.get("remap") or {}).values()) + [v for v in (j.get("env") or {}).values() if isinstance(v, str)]
-        for v in dirs:
+        for v in job_dirs(j, produced):
             inputs[v + "/"] = mine["dirs"][v + "/"] = dir_fp(safe_rel(shot, v, kind="dir"))
         per_job[j["id"]] = mine
     from .preflight import engine_commit
@@ -602,7 +632,7 @@ def cancel_requested(shot, rid, key):
 # ---------------------------------------------------------------- cache plan
 def _job_static(shot, j, m):
     mine = m["per_job"][j["id"]]
-    ins = {rel: m["inputs"].get(rel) for rel in job_inputs(shot, j)}
+    ins = {rel: m["inputs"].get(rel) for rel in job_inputs(shot, j, produced_by_deps(m["spec"], j))}
     params = {k: v for k, v in j.items() if k not in ("title", "purpose", "deadline_s", "stall_s", "workers")}
     tools = {k: v for k, v in m["tools"].items() if k in tools_needed({"jobs": [j]})}
     return hashlib.sha256(json.dumps([params, mine, ins, tools, m["engine"]["version"]], sort_keys=True,

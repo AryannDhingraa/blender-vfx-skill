@@ -72,6 +72,10 @@ def video(ffmpeg, ffprobe, a, b):
 
 
 def _read(path):
+    if path.lower().endswith(".npy"):
+        import numpy as np
+        d = np.load(path).astype(np.float32)
+        return d[..., None] if d.ndim == 2 else d
     os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
     import cv2
     im = cv2.imread(path, cv2.IMREAD_UNCHANGED)
@@ -107,14 +111,17 @@ def frames(pat_a, pat_b, first, last):
         if a.shape[-1] == 4:
             amse = float(np.mean((a[..., 3] - b[..., 3]) ** 2))
             al = 99.0 if amse == 0 else 10 * math.log10(1.0 / amse)
-        worst_abs = max(worst_abs, float(np.max(np.abs(rgb_a - rgb_b))))
-        per.append((f, psnr, al))
-    ps = [p for _, p, _ in per]
+        diff = float(np.max(np.abs(a - b)))
+        worst_abs = max(worst_abs, diff)
+        per.append((f, psnr, al, diff == 0.0))
+    ps = [p for _, p, _, _ in per]
     return {"kind": "frames", "compared": len(per), "missing_a": missing_a, "missing_b": missing_b,
             "psnr_tonemapped": {"min": round(min(ps), 2) if ps else None, "mean": round(sum(ps) / len(ps), 2) if ps else None,
                                 "worst_frame": min(per, key=lambda x: x[1])[0] if per else None},
-            "alpha_psnr_min": round(min(a for _, _, a in per if a is not None), 2) if any(a is not None for _, _, a in per) else None,
-            "largest_abs_difference": round(worst_abs, 4)}
+            "alpha_psnr_min": round(min(a for _, _, a, _ in per if a is not None), 2) if any(a is not None for _, _, a, _ in per) else None,
+            "bit_identical_frames": sum(1 for *_, same in per if same),
+            "differing_frames": [f for f, _, _, same in per if not same][:400],
+            "largest_abs_difference": round(worst_abs, 6)}
 
 
 def _flat(d, prefix=""):
