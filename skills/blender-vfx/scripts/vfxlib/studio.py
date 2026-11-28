@@ -486,7 +486,16 @@ class Hub:
         return {"version": __version__, "root": self.root, "here": self.here, "machine": ev.machine_kind(),
                 "shots": out, "preflight": pre, "metrics": self.metrics(), "settings": settings, "settings_error": err,
                 "telemetry": self.telemetry, "alerts": self.alerts.list(), "glossary": glossary(), "seq": self.seq,
-                "runner": self.runner_status()}
+                "runner": self.runner_status(), "service": self.service_status()}
+
+    def service_status(self):
+        from . import diagnostics
+        from . import runner as rn
+        from .launcher import read_json, cpath
+        last = read_json(cpath("launch.json")) or {}
+        return {"app": bool(getattr(self, "app_mode", False)), "stop_requested": rn.stop_requested(),
+                "full_check": diagnostics.status(self.root),
+                "last_launch": {k: last.get(k) for k in ("t", "studio", "runner", "seconds", "ok", "error")} if last else None}
 
     def scan(self, sid):
         path = self.shot_dir(sid)
@@ -529,9 +538,12 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, hub, port=8765, token=None, quiet=False):
+    def __init__(self, hub, port=8765, token=None, quiet=False, secret=None):
         super().__init__(("127.0.0.1", port), Handler)
         self.hub = hub
+        self.secret = secret            # app mode: launcher-signed single-use login links and the health proof
+        self.used_links = set()
+        self.quit = threading.Event()
         self.token = token or secrets.token_urlsafe(24)
         self.session = secrets.token_urlsafe(24)
         self.csrf = secrets.token_urlsafe(24)
@@ -609,6 +621,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, AssertionError):
             return self._send(400, "bad JSON")
         path = urllib.parse.urlsplit(self.path).path
+        if path in ("/api/runner/stop", "/api/studio/quit", "/api/diagnostics/run"):
+            return self._service_action(path, body)
         if path not in ("/api/approve", "/api/decline", "/api/cancel"):
             return self._send(404, "not found")
         shot = self.server.hub.shot_dir(str(body.get("shot", "")))
@@ -630,12 +644,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": str(e)}, 409)
         return self._json({"ok": True})
 
+    def _service_action(self, path, body):
+        """Stop the runner, quit the Studio, or start the full check. Fixed commands, no arguments
+        from the browser apart from the stop mode."""
+        from . import runner as rn
+        from . import diagnostics
+        if path == "/api/runner/stop":
+            mode = body.get("mode")
+            if mode not in ("idle", "now"):
+                return self._json({"ok": False, "error": "mode is idle or now"}, 400)
+            rn.request_stop(mode)
+            return self._json({"ok": True})
+        if path == "/api/studio/quit":
+            if not self.server.secret:
+                return self._json({"ok": False, "error": "this Studio was started from Terminal: stop it there with Ctrl+C"}, 409)
+            self._json({"ok": True})
+            self.server.quit.set()
+            return None
+        if diagnostics.running():
+            return self._json({"ok": False, "error": "a full check is already running"}, 409)
+        import subprocess
+        from .launcher import log_dir
+        log = open(os.path.join(log_dir(), "diagnose.log"), "ab")
+        subprocess.Popen([sys.executable, os.path.join(SCRIPTS, "vfx.py"), "diagnose", "--root", self.server.hub.root],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+        log.close()
+        return self._json({"ok": True})
+
     def do_GET(self):
         if self.headers.get("Host", "") not in self.server.allowed_hosts:
             return self._send(403, "bad host")
         u = urllib.parse.urlsplit(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query, max_num_fields=8).items()}  # unknown keys ignored
+        if u.path == "/healthz":  # unauthenticated, says nothing about projects; proves it is this Mac's Studio
+            body = {"app": "vfx-studio"}
+            c = q.get("c", "")
+            if self.server.secret and 16 <= len(c) <= 64 and all(ch in "0123456789abcdef" for ch in c):
+                from .launcher import sign
+                body["proof"] = sign(self.server.secret, "health", c)
+            return self._json(body)
         if u.path == "/login":
+            if self.server.secret and q.get("k"):
+                from .launcher import check_login
+                if check_login(self.server.secret, q["k"], self.server.used_links):
+                    return self._send(303, "", headers={"Location": "/", "Set-Cookie":
+                                      f"vfxs={self.server.session}; HttpOnly; SameSite=Strict; Path=/"})
+                return self._send(401, "this link was already used or has expired: open VFX Studio again from the Dock")
             if hmac.compare_digest(q.get("t", ""), self.server.token):
                 return self._send(303, "", headers={"Location": "/", "Set-Cookie":
                                   f"vfxs={self.server.session}; HttpOnly; SameSite=Strict; Path=/"})
@@ -707,14 +761,78 @@ class Handler(http.server.BaseHTTPRequestHandler):
             hub.remove_client(qd)
 
 
-def start(root, port=8765, quiet=False, token=None, telemetry_s=10.0, discover_s=10.0):
+def start(root, port=8765, quiet=False, token=None, telemetry_s=10.0, discover_s=10.0, secret=None):
     hub = Hub(root, telemetry_s, discover_s)
+    hub.app_mode = secret is not None
     hub.discover()
     hub.poll_once()
-    srv = Server(hub, port, token, quiet)
+    srv = Server(hub, port, token, quiet, secret)
     threading.Thread(target=hub.loop, daemon=True).start()
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
     return srv
+
+
+def serve_service(root, telemetry_s=10.0, ports=None):
+    """App mode, started by VFX Studio.app: one instance per user (lock), first free port from 8765,
+    writes ~/.config/blender-vfx/studio.json, logs only to the app's log file, runs until the
+    Studio's Quit action or SIGTERM."""
+    import signal
+    from .common import FileLock, LockTimeout
+    from .launcher import PORTS, cpath, load_secret
+    from .events import pid_start
+    if not os.path.isdir(root):
+        print(json.dumps({"ok": False, "error": f"root not found: {root}"}), flush=True)
+        return 2
+    try:
+        lock = FileLock(cpath("studio.lock"), timeout=0)
+        lock.__enter__()
+    except LockTimeout:
+        print(json.dumps({"ok": False, "error": "VFX Studio is already running"}), flush=True)
+        return 3
+    try:
+        secret = load_secret(create=True)
+        srv, err = None, None
+        hub = None
+        for port in ports or PORTS:
+            try:
+                if hub is None:
+                    srv = start(root, port, quiet=True, telemetry_s=telemetry_s, secret=secret)
+                    hub = srv.hub
+                else:
+                    srv = Server(hub, port, None, True, secret)
+                    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
+                break
+            except OSError as e:
+                err, srv = e, None
+        if srv is None:
+            print(json.dumps({"ok": False, "error": f"no free port in {PORTS[0]}-{PORTS[-1]}: {err}"}), flush=True)
+            return 2
+        info = {"pid": os.getpid(), "pid_start": pid_start(os.getpid()), "port": srv.server_address[1], "t": round(time.time(), 1),
+                "engine": __version__, "root": srv.hub.root}
+        from .common import atomic_write
+        atomic_write(cpath("studio.json"), json.dumps(info))
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} VFX Studio {__version__} on 127.0.0.1:{info['port']} (app mode)", flush=True)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, lambda *_: srv.quit.set())
+        try:
+            while not srv.quit.wait(1.0):
+                pass
+        except KeyboardInterrupt:
+            pass
+        srv.hub.stop.set()
+        srv.shutdown()
+        cur = None
+        try:
+            with open(cpath("studio.json")) as f:
+                cur = json.load(f)
+        except (OSError, ValueError):
+            pass
+        if cur and cur.get("pid") == os.getpid():
+            os.unlink(cpath("studio.json"))
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} stopped", flush=True)
+        return 0
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def serve(root, port=8765, open_browser=False, telemetry_s=10.0):

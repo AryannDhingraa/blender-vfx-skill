@@ -44,7 +44,7 @@ async function get(path) {
   return r.json();
 }
 const shot = () => (S.data ? S.data.shots.find((s) => s.id === S.shot) : null);
-async function post(path, body) {  // the only writes: approve, decline, cancel. Same-origin, CSRF token, JSON.
+async function post(path, body) {  // the only writes: approve, decline, cancel, stop runner, quit, full check. Same-origin, CSRF token, JSON.
   const r = await fetch(path, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "X-VFX-CSRF": S.data.csrf },
     body: JSON.stringify(body) });
   let j = {}; try { j = await r.json(); } catch (e) { j = { error: await r.text().catch(() => String(r.status)) }; }
@@ -67,8 +67,10 @@ function progressCard(s) {
   const runner = S.data.runner || {};
   const live = prod.runs.filter((r) => r.state === "running");
   const pending = prod.requests.filter((r) => r.status === "pending");
+  const svc = S.data.service || {};
   box.append(add(el("p", "small"), status(runner.online ? "PASS" : "UNKNOWN", runner.online ? `Runner online on the ${where(runner.machine)}` : "Runner not running"),
-    runner.online ? null : el("span", "faint small", "  start it with start_studio.sh")));
+    runner.online ? null : el("span", "faint small", "  open VFX Studio from the Dock to start it")));
+  if (runner.online) box.append(runnerControls(runner, svc, live.length > 0));
   for (const run of live) box.append(runBlock(s, run));
   if (!live.length) {
     const last = prod.runs.slice(-1)[0];
@@ -84,6 +86,61 @@ function progressCard(s) {
     box.append(b);
   }
   return box;
+}
+function runnerControls(runner, svc, busy) {
+  const row = el("div", "actions");
+  if (svc.stop_requested || runner.stop_requested) {
+    row.append(el("span", "st-warn small", (svc.stop_requested || runner.stop_requested) === "now" ? "Runner is stopping now" : "Runner will stop when the current run finishes"));
+    return row;
+  }
+  const idle = el("button", "btn small", busy ? "Stop runner after this run" : "Stop runner");
+  idle.onclick = async () => {
+    if (!confirm(busy ? "Stop the runner when the current run finishes? Approved work in progress continues until then." : "Stop the runner? Open VFX Studio again to restart it.")) return;
+    try { await post("/api/runner/stop", { mode: "idle" }); idle.disabled = true; idle.textContent = "Stopping…"; } catch (e) { alert(`Could not stop: ${e.message}`); }
+  };
+  row.append(idle);
+  if (busy) {
+    const now = el("button", "btn small danger", "Stop runner now");
+    now.onclick = async () => {
+      if (!confirm("Stop the runner now? The current run is cancelled. Frames already verified are kept and reused next time.")) return;
+      try { await post("/api/runner/stop", { mode: "now" }); now.disabled = true; now.textContent = "Stopping…"; } catch (e) { alert(`Could not stop: ${e.message}`); }
+    };
+    row.append(now);
+  }
+  return row;
+}
+const CHECK_STATE = { valid: ["PASS", "Up to date"], needed: ["UNKNOWN", "Needed"], never: ["UNKNOWN", "Not run yet"], running: ["running", "Running now"], failed: ["FAIL", "Found problems"] };
+function studioCard() {
+  const svc = S.data.service || {};
+  const c = add(el("div", "card"), el("h2", "", "VFX Studio app"));
+  const fc = svc.full_check || { state: "never", why: [] };
+  const [st, words] = CHECK_STATE[fc.state] || ["UNKNOWN", fc.state];
+  const rows = el("div", "rows");
+  rows.append(add(el("div"), el("span", "", "Full check"), status(st, words)));
+  if (fc.t) rows.append(add(el("div"), el("span", "", "Last full check"), el("span", "", `${ago(fc.t)}${fc.seconds ? ` · took ${dur(fc.seconds)}` : ""}`)));
+  const ll = svc.last_launch;
+  if (ll && ll.seconds) {
+    const s = ll.seconds, total = s.browser_asked || s.runner_checked || s.studio_ready;
+    rows.append(add(el("div"), el("span", "", "Last start"), el("span", "", `${total !== undefined ? total.toFixed(2) + " s" : "unknown"} · viewer ${ll.studio}, runner ${ll.runner}`)));
+  }
+  c.append(rows);
+  if (fc.why && fc.why.length) c.append(el("p", "faint small", `Why: ${fc.why.join("; ")}.`));
+  c.append(el("p", "faint small", "The full check runs the readiness check and the viewer self-test (about 90 seconds). Opening the app never runs it."));
+  const act = el("div", "actions");
+  const run = el("button", "btn small", "Run full check");
+  run.disabled = fc.state === "running";
+  run.onclick = async () => { try { await post("/api/diagnostics/run", {}); run.disabled = true; run.textContent = "Running…"; } catch (e) { alert(`Could not start: ${e.message}`); } };
+  act.append(run);
+  if (svc.app) {
+    const quit = el("button", "btn small danger", "Quit VFX Studio");
+    quit.onclick = async () => {
+      if (!confirm("Quit the Studio viewer? The runner keeps going with approved work until you stop it. Open VFX Studio from the Dock to come back.")) return;
+      try { await post("/api/studio/quit", {}); document.body.replaceChildren(el("p", "sub", "VFX Studio has quit. Open it again from the Dock.")); } catch (e) { alert(`Could not quit: ${e.message}`); }
+    };
+    act.append(quit);
+  }
+  c.append(act);
+  return c;
 }
 function lastRunLink(s, run) {
   const b = el("button", "btn small", "Show steps"); b.onclick = () => { const d = openDrawer(); d.className = ""; d.replaceChildren(runBlock(s, run, true)); };
@@ -367,6 +424,8 @@ function viewOverview() {
   if (!Object.keys(pre).length) ready.append(el("p", "muted small", "No readiness check yet"));
   for (const [n, r] of Object.entries(pre))
     ready.append(add(el("div", "rows"), add(el("div"), el("span", "", where(n)), status(r.ok ? "PASS" : "FAIL", r.ok ? "Ready" : "Not ready"))));
+  const fc = (S.data.service || {}).full_check;
+  if (fc) ready.append(add(el("div", "rows"), add(el("div"), el("span", "", "Full check"), status(...(CHECK_STATE[fc.state] || ["UNKNOWN", fc.state])))));
   ready.onclick = () => go("machine");
   const prob = add(el("div", "card click"), el("h2", "", "Problems"));
   const act = (S.data.alerts.active || []).filter((a) => a.sev !== "info" && (!a.shot || a.shot === s.id));
@@ -454,6 +513,7 @@ function viewMachine() {
   }
   const pre = S.data.preflight || {};
   const g = el("div", "grid g-2"); g.style.marginTop = "14px";
+  g.append(studioCard());
   for (const [n, r] of Object.entries(pre)) {
     const c = add(el("div", "card"), el("h2", "", `${where(n)} readiness · checked ${ago(r.time)}`));
     if (n !== S.data.machine) c.append(el("p", "faint small", n === "cowork-vm" ? "No live readings: the Cowork VM only runs while Claude works. This is its last check." : "Last check from that machine."));

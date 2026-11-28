@@ -10,6 +10,14 @@ python3 scripts/vfx.py studio --root PROJECTS_FOLDER --open
 
 It prints a link with a one-time token and opens it. Keep the Terminal window open; Ctrl+C stops it. It listens on 127.0.0.1 only.
 
+### As a Mac app (no Terminal)
+
+`vfx.py app --root PROJECTS --make-app ~/Applications --python ~/.venvs/vfx/bin/python` writes `VFX Studio.app` (a zsh script in a normal bundle, no admin rights). Opening it runs `vfx.py app`: a light readiness check (milliseconds; never the 90-second full check), reuses a running Studio only if it answers a challenge signed with the private launch secret in `~/.config/blender-vfx/studio.secret`, starts the Studio (first free port from 8765) and the runner if their locks are free, then opens a single-use login link valid for 2 minutes. Each launch is timed in `_studio/reports/launch_history.jsonl`.
+- Both processes are detached: closing the browser does not stop approved work. Stop the runner from the Production card (after this run, or now) and quit from Machine, VFX Studio app. Or `vfx.py app --root PROJECTS --stop [all|runner|runner-now]`.
+- The runner keeps the Mac awake (`caffeinate -i`) only while a run is active.
+- Full check (preflight plus self-test) runs from Machine, VFX Studio app. Its result is cached with a fingerprint of the engine, Python, tools and macOS; the Studio says when an update needs a new check. `vfx.py diagnose --root PROJECTS` runs it from Terminal.
+- Optional start at login: the bundle carries `Contents/Resources/local.vfxstudio.launcher.plist` (starts in the background, no browser). It is not installed. To turn it on: copy it to `~/Library/LaunchAgents/` and run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.vfxstudio.launcher.plist`; to turn it off: `launchctl bootout gui/$(id -u)/local.vfxstudio.launcher` and delete the file. Or add the app in System Settings, General, Login Items.
+
 ## What it shows
 
 - Two display modes over the same records: Filmmaker (plain words) and VFX Artist (commands, results, code). Neither changes the shot.

@@ -7,6 +7,8 @@
   vfx.py snapshot SHOT_DIR SCRIPT [--label NAME] record a script before running it
   vfx.py studio --root PROJECTS [--open]         local viewer (127.0.0.1); approve, decline, cancel are its only actions
   vfx.py runner --root PROJECTS                  native runner: executes approved pipelines only
+  vfx.py app --root PROJECTS [--stop|--status]   what VFX Studio.app runs: start or reuse Studio and runner, open it
+  vfx.py diagnose --root PROJECTS                full check (preflight and Studio self-test), cached for the app
   vfx.py pipeline submit|status|cancel SHOT [PIPELINE.json]   request approval for a pipeline, list runs
   vfx.py compare video|frames|scene A B          reproducibility numbers (PSNR, SSIM, tags, scene diff)
   vfx.py status SHOT_DIR                         state, stale results, jobs (one call)
@@ -170,7 +172,27 @@ def cmd_studio(a):
         return out(rep, 0 if rep["ok"] else 1)
     if not a.root:
         return out({"ok": False, "error": "studio needs --root PROJECTS_FOLDER"}, 2)
+    if a.service:
+        return studio.serve_service(a.root, a.telemetry_seconds)
     return studio.serve(a.root, a.port, a.open, a.telemetry_seconds)
+
+
+def cmd_app(a):
+    from vfxlib import launcher
+    if a.make_app:
+        from vfxlib import macapp
+        return out({"ok": True, "app": macapp.build(a.make_app, a.root, a.python or sys.executable)})
+    if a.status:
+        return out(launcher.status(a.root))
+    if a.stop:
+        return out(launcher.stop(a.root, a.stop))
+    return launcher.launch(a.root, background=a.background, t0=os.environ.get("VFX_LAUNCH_T0"))
+
+
+def cmd_diagnose(a):
+    from vfxlib import diagnostics
+    rep = diagnostics.run_full(a.root, a.idle_seconds)
+    return out(rep, 0 if rep.get("ok") else 1)
 
 
 def cmd_state(a):
@@ -364,7 +386,14 @@ def main(argv=None):
     p.add_argument("--open", action="store_true"); p.add_argument("--selftest", action="store_true")
     p.add_argument("--idle-seconds", type=float, default=60); p.add_argument("--report")
     p.add_argument("--telemetry-seconds", type=float, default=10.0, help="machine readings interval; 0 turns them off")
+    p.add_argument("--service", action="store_true", help="app mode, started by VFX Studio.app")
     p.set_defaults(fn=cmd_studio)
+    p = sub.add_parser("app"); p.add_argument("--root", required=True); p.add_argument("--background", action="store_true")
+    p.add_argument("--stop", nargs="?", const="all", choices=["all", "runner", "runner-now"]); p.add_argument("--status", action="store_true")
+    p.add_argument("--make-app", metavar="FOLDER", help="write VFX Studio.app into FOLDER"); p.add_argument("--python", help="Python for the app to use")
+    p.set_defaults(fn=cmd_app)
+    p = sub.add_parser("diagnose"); p.add_argument("--root", required=True); p.add_argument("--idle-seconds", type=float, default=60)
+    p.set_defaults(fn=cmd_diagnose)
     p = sub.add_parser("status"); p.add_argument("dir"); p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("state")

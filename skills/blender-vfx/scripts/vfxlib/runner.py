@@ -140,6 +140,53 @@ def tools_path():
     return os.path.join(CONFIG_DIR, "runner.json")
 
 
+def stop_path():
+    return os.path.join(CONFIG_DIR, "runner.stop")
+
+
+def request_stop(mode):
+    """Ask the local runner to stop: 'idle' after the current run, 'now' stops the current run too
+    (verified frames are kept and reused). The file lives in the user's private config folder."""
+    if mode not in ("idle", "now"):
+        raise SpecError("stop mode is idle or now")
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    atomic_write(stop_path(), json.dumps({"mode": mode, "t": time.time()}))
+
+
+def stop_requested():
+    try:
+        with open(stop_path()) as f:
+            m = json.load(f).get("mode")
+        return m if m in ("idle", "now") else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+class KeepAwake:
+    """macOS only: keeps the Mac from idle-sleeping while a run is active (caffeinate -i), never otherwise."""
+
+    def __init__(self):
+        self.p = None
+
+    def __enter__(self):
+        if sys.platform == "darwin" and os.path.exists("/usr/bin/caffeinate"):
+            try:
+                self.p = subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.p = None
+        return self
+
+    def __exit__(self, *a):
+        if self.p and self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+        return False
+
+
 def detect_tools():
     from .jobs import find_blender
     venv = os.path.join(os.path.expanduser("~"), ".venvs", "vfx", "bin", "python")
@@ -804,6 +851,7 @@ class Run:
         self.dir = sdir(shot, "runs", self.rid)
         os.makedirs(self.dir, exist_ok=True)
         self.poll = poll
+        self.beat = None
         self.by = {j["id"]: j for j in spec["jobs"]}
         self.keys = unit_keys(shot, spec, m)
         self.cache = load_cache(shot, spec)
@@ -1153,6 +1201,9 @@ class Run:
                 if cancel_requested(self.shot, self.rid, self.key):
                     self.stop("cancelled", "cancelled from the Studio")
                     break
+                if stop_requested() == "now":
+                    self.stop("cancelled", "stopped from the Studio with the runner")
+                    break
                 for j in self.spec["jobs"]:
                     jd = self.jobs[j["id"]]
                     if jd["state"] == "waiting":
@@ -1195,6 +1246,8 @@ class Run:
                 if now - last_save > 1.0:
                     self.save_cache()
                     self.progress()
+                    if self.beat:
+                        self.beat()  # the runner stays visibly alive during long runs
                     last_save = now
                 if all(s in ("done", "failed") for s in states):
                     self.state = "done" if all(s == "done" for s in states) else "failed"
@@ -1363,12 +1416,18 @@ def serve(root, once=False, poll=1.0):
     key = load_key(create=True)
     tools = load_tools(create=True)
     os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a polite stop still marks the run and the heartbeat
     lock = FileLock(os.path.join(CONFIG_DIR, "runner.lock"), timeout=1)
     try:
         lock.__enter__()
     except Exception:
         print(json.dumps({"ok": False, "error": "another runner is already running on this machine"}))
         return 2
+    try:
+        os.unlink(stop_path())  # a stop request belongs to the runner that was running then
+    except OSError:
+        pass
     print(f"VFX runner {__version__} watching {root}\nTrusted tools ({tools_path()}):")
     for k, v in tools.items():
         print(f"  {k}: {v}")
@@ -1390,7 +1449,7 @@ def serve(root, once=False, poll=1.0):
     ident = tool_identity(tools, [k for k, v in tools.items() if v])
     try:
         while True:
-            heartbeat(root, {"state": "idle", "tools": tools, "tools_identity": ident})
+            heartbeat(root, {"state": "idle", "tools": tools, "tools_identity": ident, "stop_requested": stop_requested()})
             for sid, shot in discover_shots(root).items():
                 for req in list_requests(shot):
                     if req["status"] != "approved":
@@ -1407,14 +1466,31 @@ def serve(root, once=False, poll=1.0):
                         continue
                     if not consume(shot, req["rid"]):
                         continue  # someone else already started it: never run twice
-                    heartbeat(root, {"state": "running", "shot": sid, "rid": req["rid"], "tools": tools, "tools_identity": ident})
+                    def beat(sid=sid, rid=req["rid"]):
+                        heartbeat(root, {"state": "running", "shot": sid, "rid": rid, "tools": tools, "tools_identity": ident,
+                                         "stop_requested": stop_requested()})
+                    beat()
                     m = manifest(shot, spec, tools)
-                    Run(shot, req, spec, m, tools, key).run()
+                    with KeepAwake():
+                        run = Run(shot, req, spec, m, tools, key)
+                        run.beat = beat
+                        run.run()
+                    if stop_requested():
+                        break
+                if stop_requested():
+                    break
+            if stop_requested():
+                print("Stopped from the Studio.", flush=True)
+                return 0
             if once:
                 return 0
             time.sleep(poll)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         return 0
     finally:
+        try:
+            os.unlink(stop_path())
+        except OSError:
+            pass
         heartbeat(root, {"state": "stopped", "tools": tools, "tools_identity": ident})
         lock.__exit__(None, None, None)
