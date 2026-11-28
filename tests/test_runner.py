@@ -366,3 +366,14 @@ def test_request_from_vm_uses_published_mac_tools(env, monkeypatch):
     assert req["tools"] == {k: ident[k] for k in req["tools"]}
     monkeypatch.undo()
     R.approve(env["shot"], req["rid"], req["spec_hash"], env["key"], env["tools"])  # Mac recomputes: same hash
+
+
+def test_tool_patterns_only_replace_the_frame_token(tmp_path):
+    shot = tmp_path / "T0000gn" / "50% shot"
+    shot.mkdir(parents=True)
+    ff = R.tool_pattern(str(shot), "frames/f####.png", "ffmpeg")
+    assert ff.endswith("T0000gn/50%% shot/frames/f%04d.png"), ff
+    bl = R.tool_pattern(str(shot), "render/####.exr", "blender")
+    assert bl.endswith("T0000gn/50% shot/render/####.exr"), bl
+    with pytest.raises(R.SpecError):
+        R.tool_pattern(str(tmp_path), "a#b/####.exr", "blender")

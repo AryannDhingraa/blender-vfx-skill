@@ -90,7 +90,7 @@ def frames(pat_a, pat_b, first, last):
     import numpy as np
     per, missing_a, missing_b, worst_abs = [], [], [], 0.0
     for f in range(first, last + 1):
-        pa, pb = pat_a.replace("####", "%04d" % f), pat_b.replace("####", "%04d" % f)
+        pa, pb = ("%04d" % f).join(pat_a.rsplit("####", 1)), ("%04d" % f).join(pat_b.rsplit("####", 1))
         a = _read(pa) if os.path.exists(pa) else None
         b = _read(pb) if os.path.exists(pb) else None
         if a is None:
@@ -154,13 +154,12 @@ def scene(path_a, path_b, tol=1e-3):
 
 
 def run_job(shot, j, tools):
-    from .runner import safe_rel, frame_path
+    from .runner import safe_rel
     root = os.path.realpath(shot)
     if j["kind"] == "video":
         rep = video(tools["ffmpeg"], tools["ffprobe"], safe_rel(shot, j["a"]), safe_rel(shot, j["b"]))
     elif j["kind"] == "frames":
-        rep = frames(frame_path(shot, j["a"], 0).replace("0000", "####"), frame_path(shot, j["b"], 0).replace("0000", "####"),
-                     j["frames"][0], j["frames"][1])
+        rep = frames(os.path.join(root, j["a"]), os.path.join(root, j["b"]), j["frames"][0], j["frames"][1])
     else:
         rep = scene(safe_rel(shot, j["a"]), safe_rel(shot, j["b"]))
     out = os.path.join(root, j["output"])

@@ -103,6 +103,18 @@ def frame_path(shot, pattern, f):
     return os.path.join(os.path.realpath(shot), pattern.replace("####", "%04d" % f))
 
 
+def tool_pattern(shot, pattern, tool):
+    """Full path with the frame placeholder in the tool's own syntax. Only the #### token
+    is substituted, and characters the tool would read as placeholders are escaped."""
+    full = os.path.join(os.path.realpath(shot), pattern)
+    head, tail = full.rsplit("####", 1)
+    if tool == "ffmpeg":
+        return head.replace("%", "%%") + "%04d" + tail.replace("%", "%%")
+    if "#" in head + tail:
+        raise SpecError(f"Blender output paths cannot contain # outside the frame number: {pattern}")
+    return head + "####" + tail
+
+
 def key_path():
     return os.path.join(CONFIG_DIR, "runner.key")
 
@@ -884,14 +896,14 @@ class Run:
             return
         root = os.path.realpath(self.shot)
         if t == "ffmpeg_extract":
-            out = frame_path(self.shot, j["output"], 0).replace("0000", "%04d")
+            out = tool_pattern(self.shot, j["output"], "ffmpeg")
             os.makedirs(os.path.dirname(out), exist_ok=True)
             cmd = [self.tools["ffmpeg"], "-v", "error", "-y", "-i", safe_rel(self.shot, j["input"])] + EXTRACT_PRESETS[j["preset"]] + \
                   ["-start_number", str(j["frames"][0]), "-frames:v", str(j["frames"][1] - j["frames"][0] + 1), out]
             jd["procs"].append(Proc(cmd, root, self.log(j["id"]), self.env(j)))
             jd["pending_units"] = todo
         elif t == "ffmpeg_encode":
-            inp = frame_path(self.shot, j["input"], 0).replace("0000", "%04d")
+            inp = tool_pattern(self.shot, j["input"], "ffmpeg")
             outp = os.path.join(root, j["output"])
             os.makedirs(os.path.dirname(outp), exist_ok=True)
             cmd = [self.tools["ffmpeg"], "-v", "error", "-y", "-framerate", str(j["framerate"]), "-start_number", str(j["frames"][0]),
@@ -903,7 +915,7 @@ class Run:
             jd["pending_units"] = todo
             jd["final_rename"] = (outp + ".partial" + os.path.splitext(outp)[1], outp)
         elif t == "blender_render":
-            outp = frame_path(self.shot, j["output"], 0).replace("0000", "####")
+            outp = tool_pattern(self.shot, j["output"], "blender")
             os.makedirs(os.path.dirname(outp), exist_ok=True)
             cfg = os.path.join(self.dir, f"{j['id']}_setup.json")
             atomic_write(cfg, json.dumps({"persistent": bool(j.get("persistent", True)),
@@ -1122,7 +1134,10 @@ class Run:
                         # frame workers start as soon as one frame is ready; whole-process steps once every input is verified
                         go = any(self.ready(j, u) for u in todo) if j["type"] == "python_frames" else all(self.ready(j, u) for u in todo)
                         if go:
-                            self.start_job(j)
+                            try:
+                                self.start_job(j)
+                            except Exception as e:  # a step that cannot start fails clearly instead of stopping the runner
+                                self._fail_job(j, f"could not start: {type(e).__name__}: {e}"[:300])
                     elif jd["state"] == "running":
                         self.tick_job(j)
                         deadline = j.get("deadline_s")
