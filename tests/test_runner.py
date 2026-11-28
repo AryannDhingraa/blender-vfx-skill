@@ -150,6 +150,7 @@ def jobs(pr):
 def test_full_run_then_warm_cache(env):
     req, pr = run_once(env)
     assert pr["state"] == "done", pr
+    assert "samples" in pr["hardware"] and pr["jobs"][0]["started_t"] and pr["jobs"][0]["ended_t"]
     j = jobs(pr)
     assert (j["extract"]["verified"], j["render"]["verified"], j["comp"]["verified"], j["encode"]["state"]) == (6, 4, 6, "done")
     assert os.path.exists(os.path.join(env["shot"], "work/deliver/out.mov"))
@@ -404,17 +405,19 @@ def test_rebuild_pipeline_reads_outputs_of_earlier_steps(env):
          "args": ["work/rb/new.json"], "outputs": ["work/rb/new.json"], "deps": [{"job": "build"}]},
         {"id": "cmp", "type": "compare", "kind": "scene", "a": "work/rb/orig.json", "b": "work/rb/new.json",
          "output": "work/rb/cmp.json", "deps": [{"job": "fp_orig"}, {"job": "fp_new"}]}]}
+    spec["jobs"].append({"id": "render_new", "type": "blender_render", "blend": "work/rb/x.blend", "output": "work/rb/r/####.exr",
+                         "frames": [2, 3], "deps": [{"job": "build"}]})
     open(os.path.join(shot, "pipe.json"), "w").write(json.dumps(spec))
     req, pr = run_once(env)  # x.blend does not exist when the request is made
     assert pr["state"] == "done", pr
     rep = json.load(open(os.path.join(shot, "work/rb/cmp.json")))
     assert rep["identical_hash"] and rep["differences"] == 0
     req, pr = run_once(env)
-    assert all(j["cached"] == 1 for j in pr["jobs"]), pr["jobs"]
+    assert all(j["cached"] == j["total"] for j in pr["jobs"]), pr["jobs"]
     open(build, "a").write("# changed\n")
     req, pr = run_once(env)
     j = jobs(pr)
-    assert (j["build"]["verified"], j["fp_orig"]["cached"], j["fp_new"]["verified"], j["cmp"]["verified"]) == (1, 1, 1, 1)
+    assert (j["build"]["verified"], j["fp_orig"]["cached"], j["fp_new"]["verified"], j["cmp"]["verified"], j["render_new"]["verified"]) == (1, 1, 1, 1, 2)
     open(os.path.join(shot, "work/rb/x.blend"), "w").close()  # a blend that is not produced by a dependency must exist
     spec["jobs"][2]["deps"] = []
     with pytest.raises(R.SpecError):

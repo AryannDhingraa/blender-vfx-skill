@@ -309,7 +309,7 @@ def _validate_job(shot, wd, j, produced=frozenset()):
             raise SpecError(f"job {jid}: framerate must be an integer")
         _frames(j["frames"], jid)
     elif t == "blender_render":
-        safe_rel(shot, j["blend"])
+        safe_rel(shot, j["blend"], must_exist=j["blend"] not in produced)
         if not j["blend"].endswith(".blend"):
             raise SpecError(f"job {jid}: blend must be a .blend file")
         _out_rel(shot, wd, j["output"])
@@ -650,7 +650,8 @@ def dep_units(j, f, jobs_by_id):
     out = []
     for d in j.get("deps") or []:
         dj = jobs_by_id[d["job"]]
-        if d.get("map", "same") == "all" or j["type"] == "ffmpeg_encode" or units(j) == [0]:
+        # whole-step dependencies: asked for, or either side is a single step rather than frames
+        if d.get("map", "same") == "all" or j["type"] == "ffmpeg_encode" or units(j) == [0] or units(dj) == [0]:
             out += [(d["job"], u) for u in units(dj)]
             continue
         lo, hi = d.get("range") or [min(units(dj)), max(units(dj))]
@@ -890,7 +891,7 @@ class Run:
         out = {"rid": self.rid, "pipeline": self.spec["pipeline"], "title": self.spec.get("title"), "state": self.state,
                "error": self.error, "started": round(self.t0, 1), "elapsed_s": round(now - self.t0, 1), "machine": ev.machine_kind(),
                "host": socket.gethostname(), "pid": os.getpid(), "overlap": self.spec.get("overlap", True), "t": round(now, 1),
-               "jobs": []}
+               "jobs": [], "hardware": self.hw.summary() if getattr(self, "hw", None) else {"samples": 0}}
         for j in self.spec["jobs"]:
             jd = self.jobs[j["id"]]
             todo = jd["total"] - jd["cached"]
@@ -904,6 +905,7 @@ class Run:
                                                    "workers", "error", "restarts")} | {
                 "elapsed_s": round(((jd["ended"] or now) - jd["started"]), 1) if jd["started"] else None,
                 "avg_unit_s": round(avg, 2) if avg is not None else None, "eta_s": eta,
+                "started_t": round(jd["started"], 1) if jd["started"] else None, "ended_t": round(jd["ended"], 1) if jd["ended"] else None,
                 "pct": (100.0 if jd["state"] == "done" else None) if units(j) == [0] else
                        round(100.0 * (jd["verified"] + jd["cached"]) / jd["total"], 1),
                 "running": sum(1 for p in jd["procs"] if p.alive())})
@@ -1144,6 +1146,7 @@ class Run:
         ev.append(self.shot, "note", source="runner", title=f"Started: {self.spec.get('title') or self.spec['pipeline']}",
                   summary=f"run {self.rid}")
         last_save = 0.0
+        self.hw = HardwareLog(os.path.join(self.dir, "hardware.jsonl")).start()
         try:
             while True:
                 now = time.time()
@@ -1203,6 +1206,7 @@ class Run:
             self.stop("interrupted", f"runner stopped: {type(e).__name__}")
             raise
         finally:
+            self.hw.close()
             self.save_cache()
             self._timings()
             self.progress()
@@ -1254,6 +1258,65 @@ class Run:
                 t[j["id"]] = {"unit_s": round((jd["ended"] - jd["started"]) * max(1, jd["workers"]) / jd["verified"], 3)}
         os.makedirs(os.path.dirname(p), exist_ok=True)
         atomic_write(p, json.dumps(t))
+
+
+class HardwareLog:
+    """Samples CPU, GPU, memory, pressure and swap every few seconds while a run is active and keeps
+    the readings in runs/<rid>/hardware.jsonl. Readings the machine does not provide stay unavailable."""
+
+    def __init__(self, path, every=3.0):
+        self.path, self.every = path, every
+        self.stop_ev = threading.Event()
+        self.rows = []
+        self.th = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self.th.start()
+        return self
+
+    def _loop(self):
+        try:
+            from .telemetry import Sampler
+            s = Sampler(disk_path=os.path.dirname(self.path))
+        except Exception:
+            return
+        while not self.stop_ev.wait(self.every):
+            try:
+                r = s.sample()
+            except Exception:
+                continue
+            g = lambda k, f: r[k].get(f) if r.get(k, {}).get("available") else None
+            row = {"t": r["t"], "cpu": g("cpu", "busy_pct"), "gpu": g("gpu", "busy_pct"), "mem_gb": g("memory", "used_gb"),
+                   "mem_pct": g("memory", "used_pct"), "pressure": g("pressure", "level"), "swap_gb": g("swap", "used_gb"),
+                   "thermal": g("thermal", "level")}
+            self.rows.append(row)
+            try:
+                with open(self.path, "a") as f:
+                    f.write(json.dumps(row) + "\n")
+            except OSError:
+                pass
+
+    def close(self):
+        self.stop_ev.set()
+        self.th.join(timeout=10)
+
+    def summary(self):
+        rows = list(self.rows)
+        if not rows:
+            return {"samples": 0}
+
+        def stat(k):
+            v = [r[k] for r in rows if r.get(k) is not None]
+            return {"avg": round(sum(v) / len(v), 1), "peak": max(v)} if v else None
+        order = {"normal": 0, "warning": 1, "critical": 2}
+        levels = [r["pressure"] for r in rows if r.get("pressure")]
+        swaps = [r["swap_gb"] for r in rows if r.get("swap_gb") is not None]
+        return {"samples": len(rows), "every_s": self.every, "cpu_pct": stat("cpu"), "gpu_pct": stat("gpu"),
+                "memory_used_gb": stat("mem_gb"), "memory_used_pct": stat("mem_pct"),
+                "pressure_worst": max(levels, key=lambda x: order.get(x, 3)) if levels else None,
+                "pressure_non_normal_samples": sum(1 for x in levels if x != "normal"),
+                "swap_growth_gb": round(swaps[-1] - swaps[0], 2) if len(swaps) > 1 else None,
+                "thermal_levels": sorted({r["thermal"] for r in rows if r.get("thermal")})}
 
 
 # ---------------------------------------------------------------- the runner service

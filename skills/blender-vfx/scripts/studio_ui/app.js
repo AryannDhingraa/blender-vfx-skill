@@ -94,6 +94,12 @@ function runBlock(s, run, full) {
   add(box, el("div", "big", run.title || run.pipeline),
     el("p", "muted small", `${STEP_WORDS[run.state] || run.state} · ${dur(run.elapsed_s)} so far · ${where(run.machine)} · ${run.overlap ? "steps overlap" : "one step at a time"}`));
   if (run.error) box.append(el("p", "st-warn small", run.error));
+  const hw = run.hardware;
+  if (hw && hw.samples) {
+    const pc = (x) => x ? `average ${x.avg}%, peak ${x.peak}%` : "not measured on this machine";
+    box.append(el("p", "faint small", `Machine during this run (${hw.samples} readings): CPU ${pc(hw.cpu_pct)} · GPU ${pc(hw.gpu_pct)} · ` +
+      `memory peak ${hw.memory_used_gb ? hw.memory_used_gb.peak + " GB" : "not measured"} · pressure ${hw.pressure_worst || "not measured"}`));
+  }
   for (const j of run.jobs) {
     const row = el("div", "step");
     const top = add(el("div", "steptop"), el("span", "", j.title), status(STEP_STATE[j.state] || "UNKNOWN", STEP_WORDS[j.state] || j.state));
