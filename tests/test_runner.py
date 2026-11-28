@@ -259,7 +259,8 @@ def test_sequential_mode(env):
     req, pr = run_once(env)
     assert pr["state"] == "done" and not pr["overlap"]
     events = [e for e in ev.read(env["shot"])[0] if e["kind"] in ("op.start", "op.end") and e["op"].startswith("pipeline")]
-    order = [(e["kind"], e["args"][1]) for e in events]
+    job_of = {e["op_id"]: e["args"][1] for e in events if e["kind"] == "op.start"}
+    order = [(e["kind"], job_of[e["op_id"]]) for e in events]
     assert order == [(k, j) for j in ("extract", "render", "comp", "encode") for k in ("op.start", "op.end")], order
 
 
