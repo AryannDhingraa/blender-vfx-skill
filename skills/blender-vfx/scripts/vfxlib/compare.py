@@ -76,6 +76,19 @@ def _read(path):
         import numpy as np
         d = np.load(path).astype(np.float32)
         return d[..., None] if d.ndim == 2 else d
+    if path.lower().endswith(".exr"):
+        try:  # the OpenEXR package reads Blender's EXRs; OpenCV's reader can refuse them
+            import OpenEXR
+            import numpy as np
+            ch = OpenEXR.File(path).channels()
+            for k in ("RGBA", "RGB"):
+                if k in ch:
+                    return np.nan_to_num(ch[k].pixels.astype(np.float32))
+            names = [n for n in ("R", "G", "B", "A") if n in ch]
+            if names:
+                return np.nan_to_num(np.dstack([ch[n].pixels for n in names]).astype(np.float32))
+        except ImportError:
+            pass
     os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
     import cv2
     im = cv2.imread(path, cv2.IMREAD_UNCHANGED)
@@ -92,15 +105,15 @@ def _read(path):
 
 def frames(pat_a, pat_b, first, last):
     import numpy as np
-    per, missing_a, missing_b, worst_abs = [], [], [], 0.0
+    per, missing_a, missing_b, unreadable, worst_abs = [], [], [], [], 0.0
     for f in range(first, last + 1):
         pa, pb = ("%04d" % f).join(pat_a.rsplit("####", 1)), ("%04d" % f).join(pat_b.rsplit("####", 1))
         a = _read(pa) if os.path.exists(pa) else None
         b = _read(pb) if os.path.exists(pb) else None
         if a is None:
-            missing_a.append(f)
+            (missing_a if not os.path.exists(pa) else unreadable).append(f"a:{f}" if os.path.exists(pa) else f)
         if b is None:
-            missing_b.append(f)
+            (missing_b if not os.path.exists(pb) else unreadable).append(f"b:{f}" if os.path.exists(pb) else f)
         if a is None or b is None or a.shape != b.shape:
             continue
         rgb_a, rgb_b = a[..., :3], b[..., :3]
@@ -115,7 +128,7 @@ def frames(pat_a, pat_b, first, last):
         worst_abs = max(worst_abs, diff)
         per.append((f, psnr, al, diff == 0.0))
     ps = [p for _, p, _, _ in per]
-    return {"kind": "frames", "compared": len(per), "missing_a": missing_a, "missing_b": missing_b,
+    return {"kind": "frames", "compared": len(per), "missing_a": missing_a, "missing_b": missing_b, "unreadable": unreadable,
             "psnr_tonemapped": {"min": round(min(ps), 2) if ps else None, "mean": round(sum(ps) / len(ps), 2) if ps else None,
                                 "worst_frame": min(per, key=lambda x: x[1])[0] if per else None},
             "alpha_psnr_min": round(min(a for _, _, a, _ in per if a is not None), 2) if any(a is not None for _, _, a, _ in per) else None,
@@ -170,6 +183,8 @@ def run_job(shot, j, tools):
         rep = video(tools["ffmpeg"], tools["ffprobe"], safe_rel(shot, j["a"]), safe_rel(shot, j["b"]))
     elif j["kind"] == "frames":
         rep = frames(os.path.join(root, j["a"]), os.path.join(root, j["b"]), j["frames"][0], j["frames"][1])
+        if rep["compared"] == 0:  # a comparison that compared nothing is a failure, not a pass
+            raise RuntimeError(f"no frame pairs could be compared (missing a {rep['missing_a'][:5]}, b {rep['missing_b'][:5]}, unreadable {rep['unreadable'][:5]})")
     else:
         rep = scene(safe_rel(shot, j["a"]), safe_rel(shot, j["b"]))
     out = os.path.join(root, j["output"])
