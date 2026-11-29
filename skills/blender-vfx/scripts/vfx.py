@@ -8,6 +8,7 @@
   vfx.py studio --root PROJECTS [--open]         local viewer (127.0.0.1); approve, decline, cancel are its only actions
   vfx.py runner --root PROJECTS                  native runner: executes approved pipelines only
   vfx.py app --root PROJECTS [--stop|--status]   what VFX Studio.app runs: start or reuse Studio and runner, open it
+  vfx.py qc OUTPUT [--plate PLATE] [--out DIR] [--baseline OLD/inspect.json]   measured shot inspection (M4)
   vfx.py diagnose --root PROJECTS                full check (preflight and Studio self-test), cached for the app
   vfx.py pipeline submit|status|cancel SHOT [PIPELINE.json]   request approval for a pipeline, list runs
   vfx.py compare video|frames|scene A B          reproducibility numbers (PSNR, SSIM, tags, scene diff)
@@ -187,6 +188,14 @@ def cmd_app(a):
     if a.stop:
         return out(launcher.stop(a.root, a.stop))
     return launcher.launch(a.root, background=a.background, t0=os.environ.get("VFX_LAUNCH_T0"))
+
+
+def cmd_qc(a):
+    from vfxlib import qc
+    rep = qc.inspect(a.output, a.plate, a.out, a.ffmpeg, a.ffprobe, a.baseline)
+    return out({"ok": True, "frames": rep["frames"], "summary": rep["summary"],
+                "flags": [{k: f[k] for k in ("id", "category", "severity", "frames")} for f in rep["flags"]],
+                "regression": rep.get("regression", {}).get("verdict")})
 
 
 def cmd_diagnose(a):
@@ -392,6 +401,9 @@ def main(argv=None):
     p.add_argument("--stop", nargs="?", const="all", choices=["all", "runner", "runner-now"]); p.add_argument("--status", action="store_true")
     p.add_argument("--make-app", metavar="FOLDER", help="write VFX Studio.app into FOLDER"); p.add_argument("--python", help="Python for the app to use")
     p.set_defaults(fn=cmd_app)
+    p = sub.add_parser("qc"); p.add_argument("output"); p.add_argument("--plate"); p.add_argument("--out")
+    p.add_argument("--baseline"); p.add_argument("--ffmpeg", default="ffmpeg"); p.add_argument("--ffprobe", default="ffprobe")
+    p.set_defaults(fn=cmd_qc)
     p = sub.add_parser("diagnose"); p.add_argument("--root", required=True); p.add_argument("--idle-seconds", type=float, default=60)
     p.set_defaults(fn=cmd_diagnose)
     p = sub.add_parser("status"); p.add_argument("dir"); p.set_defaults(fn=cmd_status)
