@@ -512,6 +512,9 @@ def manifest(shot, spec, tools):
         if j["type"] == "blender_render":
             k = "engine:" + ENGINE_SCRIPTS["render_setup"]
             code[k] = mine["code"][k] = _sha(os.path.join(SCRIPTS, ENGINE_SCRIPTS["render_setup"]))
+        if j["type"] == "compare":  # a changed comparison must not reuse an old report
+            k = "engine:vfxlib/compare.py"
+            code[k] = mine["code"][k] = _sha(os.path.join(SCRIPTS, "vfxlib", "compare.py"))
         for v in job_dirs(j, produced):
             inputs[v + "/"] = mine["dirs"][v + "/"] = dir_fp(safe_rel(shot, v, kind="dir"))
         per_job[j["id"]] = mine
@@ -597,7 +600,8 @@ def request_status(shot, rid):
 def current_hash(shot, req, tools):
     with open(safe_rel(shot, req["spec_file"])) as f:
         spec = validate(shot, json.load(f))
-    return spec_hash(manifest(shot, spec, tools)), spec
+    m = manifest(shot, spec, tools)
+    return spec_hash(m), spec, m
 
 
 def approve(shot, rid, shown_hash, key, tools):
@@ -614,7 +618,7 @@ def approve(shot, rid, shown_hash, key, tools):
         raise SpecError(f"request is {st}, not pending")
     if not hmac.compare_digest(str(shown_hash), req["spec_hash"]):
         raise SpecError("the request shown is not the one on disk; reload and review again")
-    now_hash, _ = current_hash(shot, req, tools)
+    now_hash, _, _ = current_hash(shot, req, tools)
     if now_hash != req["spec_hash"]:
         raise SpecError("the job or its inputs changed after it was requested; it needs a new request")
     nonce = secrets.token_hex(8)
@@ -954,6 +958,7 @@ class Run:
                 "elapsed_s": round(((jd["ended"] or now) - jd["started"]), 1) if jd["started"] else None,
                 "avg_unit_s": round(avg, 2) if avg is not None else None, "eta_s": eta,
                 "started_t": round(jd["started"], 1) if jd["started"] else None, "ended_t": round(jd["ended"], 1) if jd["ended"] else None,
+                "kept_previous": jd.get("kept_previous", 0),
                 "pct": (100.0 if jd["state"] == "done" else None) if units(j) == [0] else
                        round(100.0 * (jd["verified"] + jd["cached"]) / jd["total"], 1),
                 "running": sum(1 for p in jd["procs"] if p.alive())})
@@ -974,6 +979,7 @@ class Run:
         t = j["type"]
         if not todo:
             return
+        self._keep_previous(j, todo)
         root = os.path.realpath(self.shot)
         if t == "ffmpeg_extract":
             out = tool_pattern(self.shot, j["output"], "ffmpeg")
@@ -1094,6 +1100,29 @@ class Run:
             jd["error"] = jd["error"] or (f"{t} exited with code {code}" if code else f"{len(retry)} output(s) failed verification") + \
                 f"; see {os.path.basename(self.log(j['id']))}"
             jd["pending_units"] = []
+
+    def _keep_previous(self, j, todo):
+        """Outputs this run is about to replace are moved, never overwritten:
+        <workdir>/_previous/<this request>/<same relative path>. Only on the step's first start, so a retry
+        within this run does not move this run's own partial work."""
+        jd = self.jobs[j["id"]]
+        if jd.get("kept"):
+            return
+        jd["kept"] = True
+        wd = os.path.join(os.path.realpath(self.shot), self.spec["workdir"])
+        dest = os.path.join(wd, "_previous", self.rid)
+        moved = 0
+        for u in todo:
+            for p in unit_outputs(self.shot, j, u):
+                if os.path.isfile(p) and not os.path.islink(p):
+                    d = os.path.join(dest, os.path.relpath(p, wd))
+                    os.makedirs(os.path.dirname(d), exist_ok=True)
+                    os.replace(p, d)
+                    moved += 1
+        if moved:
+            jd["kept_previous"] = moved
+            with open(self.log(j["id"]), "a") as f:
+                f.write(f"kept {moved} earlier output file(s) in {os.path.relpath(dest, os.path.realpath(self.shot))}\n")
 
     def start_job_restart(self, j):
         jd = self.jobs[j["id"]]
@@ -1410,6 +1439,40 @@ def heartbeat(root, extra):
                                     machine=ev.machine_kind(), engine=__version__)))
 
 
+class Beat:
+    """Keeps runner.json fresh every few seconds from its own thread, so long checks (hashing large
+    reference folders before a run) never make the runner look offline."""
+
+    def __init__(self, root, base, every=5.0):
+        self.root, self.base, self.every = root, base, every
+        self.fields = {"state": "idle"}
+        self.lock = threading.Lock()
+        self.stop_ev = threading.Event()
+        self.th = threading.Thread(target=self._loop, daemon=True)
+        self.th.start()
+
+    def set(self, **fields):
+        self.fields = fields
+        self.write()
+
+    def write(self):
+        with self.lock:
+            heartbeat(self.root, dict(self.base, **self.fields, stop_requested=stop_requested()))
+
+    def _loop(self):
+        while not self.stop_ev.wait(self.every):
+            try:
+                self.write()
+            except OSError:
+                pass
+
+    def close(self, **fields):
+        self.stop_ev.set()
+        self.th.join(timeout=5)
+        self.fields = fields
+        self.write()
+
+
 def serve(root, once=False, poll=1.0):
     """Watch every shot under root for approved requests and run them one at a time."""
     root = os.path.realpath(root)
@@ -1447,15 +1510,17 @@ def serve(root, once=False, poll=1.0):
                 ev.append(shot, "note", source="runner", status="FAIL", title="Run interrupted",
                           summary=f"run {req['rid']} stopped when the runner stopped")
     ident = tool_identity(tools, [k for k, v in tools.items() if v])
+    beat_ = Beat(root, {"tools": tools, "tools_identity": ident})
     try:
         while True:
-            heartbeat(root, {"state": "idle", "tools": tools, "tools_identity": ident, "stop_requested": stop_requested()})
+            beat_.set(state="idle")
             for sid, shot in discover_shots(root).items():
                 for req in list_requests(shot):
                     if req["status"] != "approved":
                         continue
+                    beat_.set(state="checking", shot=sid, rid=req["rid"])  # re-verifying inputs before the run
                     try:
-                        now_hash, spec = current_hash(shot, req, tools)
+                        now_hash, spec, m = current_hash(shot, req, tools)
                         problem = check_approval(shot, req["rid"], key, now_hash)
                     except SpecError as e:
                         problem = str(e)
@@ -1466,15 +1531,12 @@ def serve(root, once=False, poll=1.0):
                         continue
                     if not consume(shot, req["rid"]):
                         continue  # someone else already started it: never run twice
-                    def beat(sid=sid, rid=req["rid"]):
-                        heartbeat(root, {"state": "running", "shot": sid, "rid": rid, "tools": tools, "tools_identity": ident,
-                                         "stop_requested": stop_requested()})
-                    beat()
-                    m = manifest(shot, spec, tools)
+                    beat_.set(state="running", shot=sid, rid=req["rid"])
                     with KeepAwake():
                         run = Run(shot, req, spec, m, tools, key)
-                        run.beat = beat
+                        run.beat = beat_.write
                         run.run()
+                    beat_.set(state="idle")
                     if stop_requested():
                         break
                 if stop_requested():
@@ -1492,5 +1554,5 @@ def serve(root, once=False, poll=1.0):
             os.unlink(stop_path())
         except OSError:
             pass
-        heartbeat(root, {"state": "stopped", "tools": tools, "tools_identity": ident})
+        beat_.close(state="stopped")
         lock.__exit__(None, None, None)

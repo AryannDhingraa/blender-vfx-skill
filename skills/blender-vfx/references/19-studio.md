@@ -53,3 +53,9 @@ Start it with the viewer on the Mac (`start_studio.sh` runs both). It executes p
 - Executables come only from `~/.config/blender-vfx/runner.json` on the Mac. Paths are shot-relative, no `..`, hidden parts or symlinks; outputs stay in the work dir. Python jobs run offline (`HF_HUB_OFFLINE=1`).
 - Frames are cached by their inputs and the frames they depend on: a changed comp script re-runs comp and encode only. Corrupt or missing outputs are redone alone.
 - Crashed workers and Blender are restarted (bounded). Deadlines and stall limits fail a job instead of hanging. Cancel from the Studio keeps verified frames.
+
+### Known limits (measured in the Iris benchmark, M2)
+- Frame state depends on earlier frames in some scenes (particles, simulations). Rendering frames 100 to 104 on their own differed from the same frames rendered as part of 19 to 199 (tone-mapped PSNR about 33 dB, against over 96 dB for a full sequential re-render). Partial re-renders and any future distributed rendering must bake or cache that state first and be checked against a sequential render.
+- A rerun never overwrites earlier outputs: files a step is about to replace are moved to `<workdir>/_previous/<request id>/`.
+- Approval checks hash every input in full, reference folders included (about 30 s for the Iris benchmark). The runner shows "checking" meanwhile and stays online.
+

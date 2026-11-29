@@ -175,6 +175,13 @@ def test_changed_script_reruns_only_downstream(env):
     req = R.submit(env["shot"], "pipe.json", env["tools"])
     assert req["plan"]["extract"]["todo"] == 0 and req["plan"]["render"]["todo"] == 0
     assert req["plan"]["comp"]["todo"] == 6 and req["plan"]["encode"]["todo"] == 1
+    R.approve(env["shot"], req["rid"], req["spec_hash"], env["key"], env["tools"])
+    R.serve(env["root"], once=True, poll=0.05)
+    pr = json.load(open(os.path.join(env["shot"], "state", "runs", req["rid"], "progress.json")))
+    j = jobs(pr)
+    assert pr["state"] == "done" and j["comp"]["kept_previous"] == 6 and j["encode"]["kept_previous"] == 1
+    kept = os.path.join(env["shot"], "work", "_previous", req["rid"])
+    assert sum(len(fs) for _, _, fs in os.walk(kept)) == 7  # the earlier comp frames and video, untouched
 
 
 def test_corrupted_frame_rerenders_alone(env):
@@ -422,3 +429,26 @@ def test_rebuild_pipeline_reads_outputs_of_earlier_steps(env):
     spec["jobs"][2]["deps"] = []
     with pytest.raises(R.SpecError):
         R.validate(shot, dict(spec, jobs=[spec["jobs"][0], dict(spec["jobs"][2], blend="work/rb/missing.blend")]))
+
+
+def test_compare_code_is_part_of_its_cache_key(env):
+    spec = {"pipeline": "cmp", "title": "c", "purpose": "c", "workdir": "work", "jobs": [
+        {"id": "c", "type": "compare", "kind": "scene", "a": "src/a.json", "b": "src/b.json", "output": "work/c.json"}]}
+    for n in ("a", "b"):
+        open(os.path.join(env["shot"], "src", n + ".json"), "w").write("{}")
+    m = R.manifest(env["shot"], R.validate(env["shot"], spec), env["tools"])
+    assert "engine:vfxlib/compare.py" in m["per_job"]["c"]["code"]
+    assert m["inputs"]["src/a.json"] and m["inputs"]["src/b.json"]
+
+
+def test_heartbeat_stays_fresh_during_long_checks(tmp_path, monkeypatch):
+    monkeypatch.setattr(R, "CONFIG_DIR", str(tmp_path / "cfg"))
+    b = R.Beat(str(tmp_path), {"tools": {}}, every=0.1)
+    b.set(state="checking", rid="x")
+    p = tmp_path / "_studio" / "runner.json"
+    t1 = json.loads(p.read_text())["t"]
+    time.sleep(0.35)  # the main thread is busy; the beat thread keeps writing
+    d = json.loads(p.read_text())
+    assert d["state"] == "checking" and d["t"] >= t1
+    b.close(state="stopped")
+    assert json.loads(p.read_text())["state"] == "stopped"
