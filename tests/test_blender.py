@@ -208,3 +208,44 @@ bpy.ops.wm.save_as_mainfile(filepath={blend!r})
     r2 = jobs.resume("render", jd, ld)
     assert r2["status"] == "success" and r2["attempt"] == 2
     assert verify_sequence(pattern, 1, 4, pixels=False)["status"] == "ok"
+
+
+def test_render_setup_remaps_and_stops_on_missing_world_image(tmp_path):
+    from conftest import make_png
+    good = tmp_path / "copy"
+    make_png(str(good / "env.png"))
+    script = PRE + f"""
+w = bpy.data.worlds.new('W'); sc.world = w; w.use_nodes = True
+img = bpy.data.images.new('env', 4, 4); img.source = 'FILE'; img.filepath = '/Volumes/old project /env.png'
+n = w.node_tree.nodes.new('ShaderNodeTexEnvironment'); n.image = img
+cfg = {str(tmp_path / 'setup.json')!r}
+json.dump({{"persistent": True, "remap": {{"/Volumes/old project /": {str(good)!r}}}}}, open(cfg, 'w'))
+run('render_setup.py', cfg)
+print(json.dumps({{"path": img.filepath, "overwrite": sc.render.use_overwrite, "placeholder": sc.render.use_placeholder}}))
+"""
+    out = run_blender(script)
+    r = _last_json(out)
+    assert r == {"path": str(good / "env.png"), "overwrite": True, "placeholder": False}
+    bad = script.replace(str(good) + "'", str(tmp_path / "nowhere") + "'")
+    with pytest.raises(AssertionError):
+        _last_json(run_blender(bad))  # exits 1 before printing: the world image is missing
+
+
+def test_scene_fingerprint_is_stable_and_sees_changes(tmp_path):
+    base = PRE + """
+bpy.ops.mesh.primitive_cube_add()
+o = bpy.context.active_object; o.name = 'Hero'
+o.location = (0, 0, 0); o.keyframe_insert('location', frame=1); o.location = (1, 2, 3); o.keyframe_insert('location', frame=10)
+m = bpy.data.materials.new('Glass'); m.use_nodes = True; o.data.materials.append(m)
+m.node_tree.nodes['Principled BSDF'].inputs['Roughness'].default_value = ROUGH
+run('scene_fingerprint.py', OUT, '1,5,10')
+"""
+    for name, rough in (("a", 0.1), ("b", 0.1), ("c", 0.4)):
+        run_blender(base.replace("ROUGH", str(rough)).replace("OUT", repr(str(tmp_path / f"{name}.json"))))
+    from vfxlib import compare
+    same = compare.scene(str(tmp_path / "a.json"), str(tmp_path / "b.json"))
+    diff = compare.scene(str(tmp_path / "a.json"), str(tmp_path / "c.json"))
+    assert same["identical_hash"] and same["differences"] == 0
+    assert diff["differences"] == 1 and diff["sections_differing"] == ["materials"]
+    fp = json.load(open(tmp_path / "a.json"))
+    assert any(v != "layered or empty" for v in fp["actions"].values())
